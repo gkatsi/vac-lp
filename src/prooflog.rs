@@ -39,25 +39,14 @@
 //! `~x_k` (`obj_k·x_k = obj_k + |obj_k|·~x_k`); the reduced-cost fixing and
 //! `δ_∅ ≥ ub` conflict tests run in that complement space, comparing `δ_∅`
 //! against the ceiling `ub' = ub − Σ min(obj,0)`. The final `pol` prices the
-//! complement axiom for a negative `d·obj_k`, so VeriPB checks the bound
+//! complement axiom for a negative `obj_k`, so VeriPB checks the bound
 //! directly on the original objective.
 
 use std::io::{self, Write};
 
-use num_bigint::BigInt;
-use num_integer::Integer;
-use num_rational::Ratio as BigRatio;
-use num_traits::{One, Signed, Zero};
-
 use crate::model::ConstraintId;
 use crate::rational::Rational;
 use crate::sparse::ConstraintMatrix;
-
-pub(crate) type BigRational = BigRatio<BigInt>;
-
-fn to_big(r: Rational) -> BigRational {
-    BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
-}
 
 /// OPB row layout for the constraint set. For constraint `i`, `ge_id[i]` is the
 /// 1-based id of its `>=` row; `le_id[i]` is `Some(id)` of its `<=` row iff `i`
@@ -142,148 +131,177 @@ pub fn write_opb(
     Ok(())
 }
 
-/// One pushable term in a `pol` linear combination, identified by its
-/// reverse-polish token (a constraint id, or a literal `x{k}` / `~x{k}`).
-pub(crate) struct Term<'a> {
-    /// Reverse-polish token naming the constraint/literal axiom.
-    pub token: String,
-    /// The term's `>=`-normalized coefficients `(var index, coeff)`.
-    pub coeffs: &'a [(usize, BigInt)],
-    /// The term's `>=`-normalized right-hand side.
-    pub rhs: BigInt,
+/// A `pol` linear combination `Σ q_t·T_t` with exact non-negative rational
+/// multipliers `q_t`, written so that no number in the proof is wider than 64
+/// bits.
+///
+/// A cutting-planes multiplier is an integer, so the sum is scaled by
+/// `D = lcm(den q_t)`. `D` and the products `D·q_t` can be far wider than the
+/// solver's own numbers (the lcm of many 64-bit denominators), but the checker
+/// multiplies for us: a multiplier written as `T p * f1 * f2 *` is the product
+/// of 64-bit factors, never formed here. Terms are grouped by denominator; each
+/// group is summed with its numerators and multiplied once by `D/den`, factored
+/// over a pairwise coprime basis of the denominators (for the dyadic backend
+/// the basis is a single power of two, so a group is an exponent class). A
+/// division by `D` is written the same way, as a chain of `d` steps, since
+/// `⌈⌈x/a⌉/b⌉ = ⌈x/ab⌉`.
+///
+/// Nothing here tracks the resulting constraint: the checker computes it.
+#[derive(Default)]
+pub(crate) struct ScaledSum {
+    terms: Vec<(Rational, String)>,
 }
 
-/// Accumulates one VeriPB `pol` derivation as a flat non-negative linear
-/// combination of terms, tracking the exact resulting constraint
-/// (`Σ coeffs[j] x_j >= rhs`) so the caller can assert it reduced to the
-/// intended target *before* the matching reverse-polish program is emitted.
-pub(crate) struct PolBuilder {
-    coeffs: Vec<BigInt>,
-    rhs: BigInt,
-    tokens: Vec<String>,
-}
-
-impl PolBuilder {
-    pub(crate) fn new(nv: usize) -> Self {
-        PolBuilder {
-            coeffs: vec![BigInt::zero(); nv],
-            rhs: BigInt::zero(),
-            tokens: Vec::new(),
+impl ScaledSum {
+    /// Add `q >= 0` copies of the constraint or literal axiom named `token`.
+    pub(crate) fn add(&mut self, token: String, q: Rational) {
+        debug_assert!(*q.numer() >= 0, "pol multipliers must be non-negative");
+        if *q.numer() != 0 {
+            self.terms.push((q, token));
         }
     }
 
-    /// Add `mult >= 0` copies of `term` to the combination.
-    pub(crate) fn add(&mut self, term: &Term<'_>, mult: &BigInt) {
-        debug_assert!(!mult.is_negative(), "pol multipliers must be non-negative");
-        if mult.is_zero() {
-            return;
-        }
-        for (j, c) in term.coeffs {
-            self.coeffs[*j] += mult * c;
-        }
-        self.rhs += mult * &term.rhs;
-        if mult.is_one() {
-            self.tokens.push(term.token.clone());
-        } else {
-            self.tokens.push(format!("{} {} *", term.token, mult));
-        }
+    /// Whether no terms have been added (an empty derivation).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.terms.is_empty()
     }
 
-    /// Empty the builder for reuse, given every variable it may have touched.
-    pub(crate) fn reset(&mut self, touched: impl IntoIterator<Item = usize>) {
-        for j in touched {
-            self.coeffs[j] = BigInt::zero();
-        }
-        self.rhs = BigInt::zero();
-        self.tokens.clear();
-    }
-
-    /// Current accumulated coefficient of variable `j`.
-    pub(crate) fn coeff(&self, j: usize) -> &BigInt {
-        &self.coeffs[j]
-    }
-
-    /// Current accumulated right-hand side.
-    pub(crate) fn rhs(&self) -> &BigInt {
-        &self.rhs
-    }
-
-    /// Whether no terms have been added yet (an empty derivation).
-    pub(crate) fn tokens_is_empty(&self) -> bool {
-        self.tokens.is_empty()
-    }
-
-    /// Render the reverse-polish program for the accumulated sum, optionally
-    /// followed by a final division (`d`) by `divide_by > 0` (VeriPB ceiling
-    /// division). Mutates the in-memory constraint to match the emitted program
-    /// so [`coeff`](Self::coeff)/[`rhs`](Self::rhs) stay in sync afterward.
-    ///
-    /// # Division semantics
-    ///
-    /// VeriPB's `d` (division) rule is defined on the *literal-normalized* form
-    /// of a constraint: every coefficient is first made non-negative by
-    /// rewriting `-c*x` as `c*~x` (with the rhs adjusted accordingly), the
-    /// resulting non-negative coefficients and the rhs are divided with
-    /// ceiling, and the result is de-normalized back to the original variables.
-    /// A plain `ceil_div` on a *variable*-indexed vector that still contains a
-    /// negative entry is **not** the same operation, even though [`ceil_div`]
-    /// computes a true mathematical ceiling for either sign.
-    ///
-    /// Counterexample: the row `-3*x >= -2` divided by `d = 2`.
-    /// Literal-normalizing first (`-3*x = 3*~x - 3`) gives `3*~x >= 1`;
-    /// dividing that with ceiling gives `2*~x >= 1`; de-normalizing back to
-    /// `x` gives `-2*x >= -1` (i.e. `x <= 0.5`, which forces `x = 0` for a
-    /// 0/1 variable). Naively `ceil_div`-ing the raw coefficient and rhs
-    /// instead gives `ceil(-3/2) = -1` and `ceil(-2/2) = -1`, i.e.
-    /// `-1*x >= -1` (`x <= 1`) — vacuously true for a 0/1 variable, and a
-    /// strictly weaker (different) constraint than the correct `-2*x >= -1`.
-    ///
-    /// This method therefore performs the literal-normalized division for
-    /// coefficients of either sign, so a negative accumulated column (e.g. a
-    /// negative objective coefficient in the final bound `pol`) divides exactly
-    /// as VeriPB's `d` rule will check it.
-    pub(crate) fn finish(&mut self, divide_by: Option<&BigInt>) -> String {
-        assert!(!self.tokens.is_empty(), "empty pol derivation");
-        // Sum the terms as a balanced tree. VeriPB adds two constraints in time
-        // linear in their size, so a chain `t1 … tn + … +` builds one growing
-        // sum and costs quadratic time in the number of terms. As a chain, the
-        // final bound of a CELAR instance had not been checked after 40
-        // minutes; one of 415k rows checks in 1.3 s as a balanced sum.
-        let mut prog = render_sum(&self.tokens);
-        if let Some(d) = divide_by {
-            assert!(d.is_positive(), "pol division by non-positive value");
-            prog.push_str(&format!(" {d} d"));
-            // VeriPB's `d` rule divides the *literal-normalized* form: each
-            // coefficient is made non-negative by rewriting `-c·x` as `c·~x`
-            // (moving `+c` to the rhs), the resulting non-negative coefficients
-            // and the rhs are ceil-divided, and the result is de-normalized back
-            // to `x`. Mirror that here so a negative accumulated coefficient
-            // (e.g. a negative objective column) divides correctly — a plain
-            // `ceil_div` on a variable-indexed vector with negative entries does
-            // not match VeriPB's semantics (see the doc comment counterexample).
-            let mut norm_rhs = self.rhs.clone();
-            for c in &self.coeffs {
-                if c.is_negative() {
-                    norm_rhs -= c; // += |c|
-                }
+    /// The reverse-polish program `D·Σ q_t·T_t`, followed, when `divide`, by
+    /// the division by `D` (VeriPB's ceiling division on the literal-normalized
+    /// form). Sums are balanced trees (see [`render_sum`]).
+    pub(crate) fn render(&mut self, divide: bool) -> String {
+        assert!(!self.terms.is_empty(), "empty pol derivation");
+        // Stable: within a group, terms keep the order they were added in.
+        self.terms.sort_by_key(|(q, _)| *q.denom());
+        let mut basis: Vec<u64> = Vec::new();
+        let mut last = 0;
+        for (q, _) in &self.terms {
+            if *q.denom() != last {
+                last = *q.denom();
+                coprime_insert(&mut basis, last as u64);
             }
-            let mut denorm_shift = BigInt::zero();
-            for c in &mut self.coeffs {
-                if c.is_negative() {
-                    let a = ceil_div(&(-&*c), d); // ceil(|c|/d) >= 0
-                    denorm_shift -= &a; // rhs -= a on de-normalization
-                    *c = -a;
-                } else {
-                    *c = ceil_div(c, d);
+        }
+        basis.sort_unstable();
+        // Exponent of each basis element in each group's denominator, and the
+        // largest (the exponent in `D`).
+        let mut groups: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+        let mut start = 0;
+        while start < self.terms.len() {
+            let den = *self.terms[start].0.denom();
+            let end = start
+                + self.terms[start..]
+                    .iter()
+                    .take_while(|(q, _)| *q.denom() == den)
+                    .count();
+            let mut rest = den as u64;
+            let exps = basis
+                .iter()
+                .map(|&b| {
+                    let mut e = 0;
+                    while rest.is_multiple_of(b) {
+                        rest /= b;
+                        e += 1;
+                    }
+                    e
+                })
+                .collect();
+            debug_assert_eq!(rest, 1, "denominator outside the coprime basis");
+            groups.push((start, end, exps));
+            start = end;
+        }
+        let top: Vec<u32> = (0..basis.len())
+            .map(|j| groups.iter().map(|g| g.2[j]).max().unwrap_or(0))
+            .collect();
+        let rendered: Vec<String> = groups
+            .iter()
+            .map(|(start, end, exps)| {
+                let tokens: Vec<String> = self.terms[*start..*end]
+                    .iter()
+                    .map(|(q, token)| match *q.numer() {
+                        1 => token.clone(),
+                        p => format!("{token} {p} *"),
+                    })
+                    .collect();
+                let mut prog = render_sum(&tokens);
+                let shift = basis
+                    .iter()
+                    .zip(&top)
+                    .zip(exps)
+                    .map(|((&b, &t), &e)| (b, t - e));
+                for f in pack_factors(shift) {
+                    prog.push_str(&format!(" {f} *"));
                 }
+                prog
+            })
+            .collect();
+        let mut prog = render_sum(&rendered);
+        if divide {
+            for f in pack_factors(basis.iter().copied().zip(top.iter().copied())) {
+                prog.push_str(&format!(" {f} d"));
             }
-            self.rhs = ceil_div(&norm_rhs, d) + denorm_shift;
         }
         prog
     }
 }
 
+/// Insert `n` into a pairwise coprime `basis` so that every number inserted so
+/// far is a product of powers of its elements. A shared factor `g` of `n` and
+/// an element `b` splits them into `b/g`, `g` and `n/g`; the product of the
+/// pieces still to place falls by `g` each time, so this terminates.
+fn coprime_insert(basis: &mut Vec<u64>, n: u64) {
+    let mut pending = vec![n];
+    while let Some(x) = pending.pop() {
+        if x == 1 {
+            continue;
+        }
+        match basis.iter().position(|&b| gcd(b, x) > 1) {
+            None => basis.push(x),
+            Some(i) => {
+                let b = basis.swap_remove(i);
+                let g = gcd(b, x);
+                pending.extend([b / g, g, x / g]);
+            }
+        }
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// `Π b^e` over `(b, e)`, as factors that each fit in an `i64`: each basis
+/// element is a divisor of a 64-bit denominator, and consecutive ones are
+/// multiplied together while the product fits.
+fn pack_factors(powers: impl Iterator<Item = (u64, u32)>) -> Vec<u64> {
+    let mut factors = Vec::new();
+    let mut current: u64 = 1;
+    for (b, e) in powers {
+        for _ in 0..e {
+            match current.checked_mul(b).filter(|&p| p <= i64::MAX as u64) {
+                Some(p) => current = p,
+                None => {
+                    factors.push(current);
+                    current = b;
+                }
+            }
+        }
+    }
+    if current > 1 {
+        factors.push(current);
+    }
+    factors
+}
+
 /// The reverse-polish program summing `tokens`, as a balanced tree.
+///
+/// VeriPB adds two constraints in time linear in their size, so a chain
+/// `t1 … tn + … +` builds one growing sum and costs quadratic time in the
+/// number of terms. As a chain, the final bound of a CELAR instance had not
+/// been checked after 40 minutes; one of 415k rows checks in 1.3 s as a
+/// balanced sum.
 pub(crate) fn render_sum(tokens: &[String]) -> String {
     fn render(tokens: &[String], prog: &mut String) {
         if let [only] = tokens {
@@ -301,16 +319,6 @@ pub(crate) fn render_sum(tokens: &[String]) -> String {
     let mut prog = String::new();
     render(tokens, &mut prog);
     prog
-}
-
-/// Ceiling division matching VeriPB's `d` rule: `ceil(n / d)` for `d > 0`.
-pub(crate) fn ceil_div(n: &BigInt, d: &BigInt) -> BigInt {
-    let (q, r) = n.div_rem(d);
-    if r.is_zero() || n.is_negative() {
-        q
-    } else {
-        q + BigInt::one()
-    }
 }
 
 /// Owns the `.pbp` output stream and the sequential VeriPB constraint-id
@@ -368,7 +376,7 @@ impl<'a> PbpWriter<'a> {
         &mut self,
         assignment: &[bool],
         named: &[(String, bool)],
-        value: &BigInt,
+        value: i64,
     ) -> io::Result<usize> {
         write!(self.w, "soli")?;
         for (j, &value) in assignment.iter().enumerate() {
@@ -424,87 +432,58 @@ impl<'a> PbpWriter<'a> {
     }
 }
 
-/// Least common multiple of the denominators of the given rationals — the
-/// scale `D` that clears all `slack` denominators so a `pol` uses integer
-/// multipliers.
-pub(crate) fn denom_lcm<I: IntoIterator<Item = Rational>>(slacks: I) -> BigInt {
-    slacks
-        .into_iter()
-        .fold(BigInt::one(), |acc, r| acc.lcm(&BigInt::from(*r.denom())))
-}
-
-/// `to_big` re-export for the emitter in `vac.rs`.
-pub(crate) fn rat_to_big(r: Rational) -> BigRational {
-    to_big(r)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rational::rat;
 
     #[test]
-    fn ceil_div_rounds_up_nonnegative() {
-        assert_eq!(
-            ceil_div(&BigInt::from(7), &BigInt::from(2)),
-            BigInt::from(4)
-        );
-        assert_eq!(
-            ceil_div(&BigInt::from(6), &BigInt::from(2)),
-            BigInt::from(3)
-        );
-        assert_eq!(
-            ceil_div(&BigInt::from(0), &BigInt::from(2)),
-            BigInt::from(0)
-        );
+    fn coprime_basis_factors_every_input() {
+        let mut basis = Vec::new();
+        for n in [12u64, 18, 35, 1 << 40, 1 << 20] {
+            coprime_insert(&mut basis, n);
+        }
+        for (i, &a) in basis.iter().enumerate() {
+            for &b in &basis[i + 1..] {
+                assert_eq!(gcd(a, b), 1, "{basis:?} not pairwise coprime");
+            }
+        }
+        for n in [12u64, 18, 35, 1 << 40, 1 << 20] {
+            let mut rest = n;
+            for &b in &basis {
+                while rest.is_multiple_of(b) {
+                    rest /= b;
+                }
+            }
+            assert_eq!(rest, 1, "{n} not a product over {basis:?}");
+        }
     }
 
     #[test]
-    fn denom_lcm_clears_denominators() {
-        use crate::rational::rat;
-        let d = denom_lcm([rat(1, 2), rat(1, 3), rat(5, 6)]);
-        assert_eq!(d, BigInt::from(6));
+    fn packed_factors_fit_and_multiply_out() {
+        let factors = pack_factors([(2u64, 70), (3, 2)].into_iter());
+        assert!(factors.iter().all(|&f| f <= i64::MAX as u64));
+        let product = factors.iter().fold(1u128, |p, &f| p * u128::from(f));
+        assert_eq!(product, (1u128 << 70) * 9);
     }
 
-    /// The counterexample from the `finish` doc comment: `-3*x >= -2` has a
-    /// negative accumulated coefficient, so dividing it by `d = 2` would
-    /// diverge from VeriPB's literal-normalize/divide/de-normalize semantics.
-    /// The `debug_assert!` in `finish` must catch this before it can silently
-    /// render a wrong (weaker) `pol` line.
+    /// `1/2·T1 + 1/3·T2 + T3` scales by `D = 6`: `3·T1 + 2·T2 + 6·T3`, each
+    /// group multiplied once by `D/den`, then divided by 6.
     #[test]
-    fn finish_division_normalizes_negative_coefficient() {
-        // The doc-comment counterexample: `-3*x >= -2` divided by `d = 2`.
-        // Literal-normalizing (`-3*x = 3*~x - 3`) gives `3*~x >= 1`; dividing
-        // with ceiling gives `2*~x >= 1`; de-normalizing back to `x` gives
-        // `-2*x >= -1`. VeriPB divides on the same literal-normalized form, so
-        // the emitted `2 d` token is checked against exactly this constraint.
-        let mut b = PolBuilder::new(1);
-        let term = Term {
-            token: "1".to_string(),
-            coeffs: &[(0, BigInt::from(-3))],
-            rhs: BigInt::from(-2),
-        };
-        b.add(&term, &BigInt::one());
-        let prog = b.finish(Some(&BigInt::from(2)));
-        assert_eq!(prog, "1 2 d");
-        assert_eq!(b.coeff(0), &BigInt::from(-2));
-        assert_eq!(b.rhs(), &BigInt::from(-1));
+    fn scaled_sum_groups_by_denominator() {
+        let mut sum = ScaledSum::default();
+        sum.add("1".into(), rat(1, 2));
+        sum.add("2".into(), rat(1, 3));
+        sum.add("3".into(), rat(1, 1));
+        sum.add("4".into(), rat(0, 1));
+        assert_eq!(sum.render(true), "3 6 * 1 3 * 2 2 * + + 6 d");
     }
 
-    /// A division whose accumulated coefficients are all non-negative must
-    /// still render exactly as before this hardening: `6*x >= 7` divided by
-    /// `d = 2` yields `3*x >= 4` (`ceil(7/2) = 4`) and the `pol` token `1 2 d`.
+    /// A single integer term renders as itself, with no scaling or division.
     #[test]
-    fn finish_division_preserves_valid_result() {
-        let mut b = PolBuilder::new(1);
-        let term = Term {
-            token: "1".to_string(),
-            coeffs: &[(0, BigInt::from(6))],
-            rhs: BigInt::from(7),
-        };
-        b.add(&term, &BigInt::one());
-        let prog = b.finish(Some(&BigInt::from(2)));
-        assert_eq!(prog, "1 2 d");
-        assert_eq!(b.coeff(0), &BigInt::from(3));
-        assert_eq!(b.rhs(), &BigInt::from(4));
+    fn scaled_sum_integer_terms() {
+        let mut sum = ScaledSum::default();
+        sum.add("7".into(), rat(5, 1));
+        assert_eq!(sum.render(true), "7 5 *");
     }
 }

@@ -18,7 +18,7 @@ pub struct ProofSummary {
     /// infeasibility refutation this is the ub the closure conflict rests on (the
     /// conclusion is `BOUNDS ub INF`), or `0` when the conclusion is `INF INF`
     /// (unconditional infeasibility, no ub axiom).
-    pub lower_bound: num_bigint::BigInt,
+    pub lower_bound: i128,
     /// True when the proof is an infeasibility refutation (a `rup` contradiction)
     /// rather than a lower-bound certificate. A ub-dependent conflict concludes a
     /// lower bound `obj >= ub`; a ub-independent one concludes `INF INF`.
@@ -54,188 +54,137 @@ pub enum ProofGoal<'a> {
     },
 }
 
-/// Floor variable `k`'s reduced-cost term out of a `pol` accumulator, leaving
-/// its objective coefficient: add the literal axiom that cancels `d_s_k = D·s_k`
-/// (`~x_k >= 0` when positive, `x_k >= 0` when negative).
-pub(super) fn prooflog_floor_var(
-    b: &mut crate::prooflog::PolBuilder,
-    k: usize,
-    d_s_k: &num_bigint::BigInt,
-) {
-    use crate::prooflog::Term;
-    use num_bigint::BigInt;
-    if d_s_k.is_zero() {
-        return;
-    }
-    if d_s_k.is_positive() {
-        let co = [(k, BigInt::from(-1))];
-        let t = Term {
-            token: format!("~x{}", k + 1),
-            coeffs: &co,
-            rhs: BigInt::from(-1),
-        };
-        b.add(&t, d_s_k);
-    } else {
-        let co = [(k, BigInt::from(1))];
-        let t = Term {
-            token: format!("x{}", k + 1),
-            coeffs: &co,
-            rhs: BigInt::zero(),
-        };
-        b.add(&t, &(-d_s_k));
+/// The latest derived form of one orientation of a row (a `>=` row, the `<=`
+/// side of an equality, or the cutoff), reduced by the crisp literals: the
+/// proof id of that form and how many crisp literals, in fixing order, it has
+/// folded. Its coefficients are the row's own less the folded columns, so they
+/// are read from the matrix when needed and never stored here.
+#[derive(Clone, Copy)]
+pub(super) struct RowForm {
+    id: usize,
+    folded: u32,
+}
+
+impl RowForm {
+    fn new(id: usize) -> Self {
+        RowForm { id, folded: 0 }
     }
 }
 
-/// Fold a BC-forced variable `k` (`forced_to_one`: `true` = forced to 1,
-/// `false` = forced to 0; derived unit constraint id `uid`) out of a `pol`
-/// accumulator, substituting `x_k` by its forced value exactly. Like
-/// [`prooflog_floor_var`] but uses the derived unit (rather than the trivial
-/// axiom) when that yields the tighter `b'`-folded bound.
-///
-/// This drives a coefficient to whatever the caller's accumulator needs (e.g.
-/// the per-group propagation certificate zeroes it); for the *final objective
-/// bound*, where `coeff(k)` must land on `d·obj_k`, a variable forced to 1 also
-/// needs the `b'_i = b_i − a_{ik}` substitution — use [`prooflog_fold_to_one`].
-pub(super) fn prooflog_fold_var(
-    b: &mut crate::prooflog::PolBuilder,
-    k: usize,
-    forced_to_one: bool,
-    uid: usize,
-    d_s_k: &num_bigint::BigInt,
-) {
-    use crate::prooflog::Term;
-    use num_bigint::BigInt;
-    use num_traits::One;
-    if d_s_k.is_zero() {
-        return;
-    }
-    let (token, coeff, rhs, mult) = match (forced_to_one, d_s_k.is_negative()) {
-        // x_k = 1, d_s_k >= 0: `~x_k >= 0` × d_s_k.
-        (true, false) => (
-            format!("~x{}", k + 1),
-            BigInt::from(-1),
-            BigInt::from(-1),
-            d_s_k.clone(),
-        ),
-        // x_k = 1, d_s_k < 0: derived unit `x_k >= 1` × (-d_s_k).
-        (true, true) => (format!("{uid}"), BigInt::from(1), BigInt::one(), -d_s_k),
-        // x_k = 0, d_s_k >= 0: derived unit `~x_k >= 1` × d_s_k.
-        (false, false) => (
-            format!("{uid}"),
-            BigInt::from(-1),
-            BigInt::zero(),
-            d_s_k.clone(),
-        ),
-        // x_k = 0, d_s_k < 0: `x_k >= 0` × (-d_s_k).
-        (false, true) => (
-            format!("x{}", k + 1),
-            BigInt::from(1),
-            BigInt::zero(),
-            -d_s_k,
-        ),
-    };
-    let co = [(k, coeff)];
-    let t = Term {
-        token,
-        coeffs: &co,
-        rhs,
-    };
-    b.add(&t, &mult);
+/// The crisp assignment the rows are reduced by: every variable fixed by an
+/// earlier group or forced by bound consistency, with its value and the id of
+/// its derived unit, and its position in fixing order.
+pub(super) struct Crisp {
+    value: Vec<Option<(bool, usize)>>,
+    order: Vec<u32>,
+    count: u32,
 }
 
-/// A row after reduction by a crisp assignment: `(pbp constraint id, nonzero
-/// `(var, coeff)` pairs, rhs)`.
-pub(super) type ReducedRow = (usize, Vec<(usize, num_bigint::BigInt)>, num_bigint::BigInt);
+impl Crisp {
+    const FREE: u32 = u32::MAX;
 
-/// Emit the VeriPB `pol` that reduces one `>=`-normalized row (`token`,
-/// `coeffs`, `rhs`) by the crisp `assign`ment — each `Some((value, unit_id))`
-/// entry substitutes that variable's fixed value into the row via
-/// [`prooflog_fold_var`], leaving a constraint over only the still-free
-/// variables. Returns the reduced row's id, coefficients, and rhs. When no
-/// assigned variable appears in the row nothing is emitted and `orig_id` (with
-/// the row unchanged) is returned.
-///
-/// This is the mechanism behind "use the reduced constraint in the `pol`": the
-/// stored group dual is a dual of the LP reduced by the fixed variables, so its
-/// multipliers must be applied to these reduced rows, not to the original ones.
-/// The proof only *logs* each reduction; VeriPB checks it.
-pub(super) fn reduce_row(
-    w: &mut crate::prooflog::PbpWriter<'_>,
-    pb: &mut crate::prooflog::PolBuilder,
-    orig_id: usize,
-    token: &str,
-    coeffs: &[(usize, num_bigint::BigInt)],
-    rhs: &num_bigint::BigInt,
-    assign: &[Option<(bool, usize)>],
-) -> std::io::Result<ReducedRow> {
-    use crate::prooflog::Term;
-    use num_bigint::BigInt;
-    use num_traits::{One, Zero};
-    // Work on the row's own columns only: the fold touches no other column,
-    // and a pass over every column per row is quadratic on a large model.
-    if !coeffs
-        .iter()
-        .any(|(k, c)| !c.is_zero() && assign[*k].is_some())
-    {
-        return Ok((orig_id, coeffs.to_vec(), rhs.clone()));
-    }
-    pb.add(
-        &Term {
-            token: token.to_string(),
-            coeffs,
-            rhs: rhs.clone(),
-        },
-        &BigInt::one(),
-    );
-    // In increasing column order, with each column once, as a pass over all
-    // columns would visit them.
-    let mut columns: Vec<usize> = coeffs.iter().map(|&(k, _)| k).collect();
-    columns.sort_unstable();
-    columns.dedup();
-    for &k in &columns {
-        if let Some((v, uid)) = assign[k] {
-            let a = pb.coeff(k).clone();
-            if !a.is_zero() {
-                prooflog_fold_var(pb, k, v, uid, &a);
-            }
+    fn new(nv: usize) -> Self {
+        Crisp {
+            value: vec![None; nv],
+            order: vec![Self::FREE; nv],
+            count: 0,
         }
     }
-    let prog = pb.finish(None);
-    let id = w.pol(&prog)?;
-    let rc: Vec<(usize, BigInt)> = columns
-        .iter()
-        .filter_map(|&k| {
-            let c = pb.coeff(k);
-            if c.is_zero() {
-                None
-            } else {
-                Some((k, c.clone()))
-            }
-        })
-        .collect();
-    let reduced_rhs = pb.rhs().clone();
-    pb.reset(columns);
-    Ok((id, rc, reduced_rhs))
+
+    /// Fix `k` to `value`, derived by unit `id`. A variable fixed again keeps
+    /// its first position: a row reduced since has already folded its column.
+    fn fix(&mut self, k: usize, value: bool, id: usize) {
+        self.value[k] = Some((value, id));
+        if self.order[k] == Self::FREE {
+            self.order[k] = self.count;
+            self.count += 1;
+        }
+    }
+
+    fn is_free(&self, k: usize) -> bool {
+        self.order[k] == Self::FREE
+    }
 }
 
-/// Reduce a cached row *further* by any newly-fixed literal, in place. The row
-/// `rr` is the latest reduced form `(id, coeffs, rhs)` (initially the original
-/// row); [`reduce_row`] folds only the crisp variables still present (earlier
-/// substitutions already zeroed their coefficients), so this substitutes exactly
-/// the literals fixed since the last call and updates `rr` to the new id/row.
-/// When nothing new is present the row (and its id) are unchanged and nothing is
-/// emitted. This is the reduced-constraint map: each row carries the proof id of
-/// its most-reduced form, so a `pol` — a group's or the final bound's — references
-/// the row already reduced by the crisp closure, with no reconstruction.
-pub(super) fn reduce_cached(
+/// Reduce `form` by the crisp literals fixed since it was last reduced: one
+/// `pol` adding, for each such column of the row, the axiom that substitutes
+/// its value (`~x_k >= 0` or the unit `x_k >= 1` for a variable fixed to 1,
+/// the unit `~x_k >= 1` or `x_k >= 0` for one fixed to 0, whichever cancels the
+/// coefficient's sign). `entries` are the row's `(column, coefficient)` pairs,
+/// negated when `negate` (the `<=` side of an equality, the cutoff). Nothing is
+/// written when no newly fixed column is in the row.
+///
+/// The group duals and the final dual are duals of the LP reduced by the fixed
+/// variables, so their multipliers price these reduced rows, not the original
+/// ones. The proof only logs each reduction; VeriPB checks it.
+pub(super) fn reduce_form(
     w: &mut crate::prooflog::PbpWriter<'_>,
-    pb: &mut crate::prooflog::PolBuilder,
-    rr: &mut ReducedRow,
-    assign: &[Option<(bool, usize)>],
+    form: &mut RowForm,
+    entries: impl Iterator<Item = (usize, i64)>,
+    negate: bool,
+    crisp: &Crisp,
+    tokens: &mut Vec<String>,
 ) -> std::io::Result<()> {
-    let token = format!("{}", rr.0);
-    *rr = reduce_row(w, pb, rr.0, &token, &rr.1, &rr.2, assign)?;
+    if form.folded == crisp.count {
+        return Ok(());
+    }
+    tokens.clear();
+    tokens.push(form.id.to_string());
+    for (k, a) in entries {
+        let order = crisp.order[k];
+        if a == 0 || order == Crisp::FREE || order < form.folded {
+            continue;
+        }
+        let (value, uid) = crisp.value[k].expect("a variable in fixing order is fixed");
+        let token = match (value, (a > 0) != negate) {
+            (true, true) => format!("~x{}", k + 1),
+            (true, false) | (false, true) => format!("{uid}"),
+            (false, false) => format!("x{}", k + 1),
+        };
+        tokens.push(match a.unsigned_abs() {
+            1 => token,
+            m => format!("{token} {m} *"),
+        });
+    }
+    if tokens.len() > 1 {
+        form.id = w.pol(&crate::prooflog::render_sum(tokens))?;
+    }
+    form.folded = crisp.count;
     Ok(())
+}
+
+/// The reduced forms of every model row: the `>=` side, and the `<=` side of
+/// an equality.
+struct RowForms {
+    ge: Vec<RowForm>,
+    le: Vec<Option<RowForm>>,
+    tokens: Vec<String>,
+}
+
+impl RowForms {
+    /// Reduce the side of row `i` that a multiplier of sign `positive` prices,
+    /// and return the id of its reduced form.
+    fn reduce(
+        &mut self,
+        w: &mut crate::prooflog::PbpWriter<'_>,
+        matrix: &ConstraintMatrix,
+        i: usize,
+        positive: bool,
+        crisp: &Crisp,
+    ) -> std::io::Result<usize> {
+        let entries = matrix
+            .row(ConstraintId(i as u32))
+            .map(|(j, a)| (j.0 as usize, a));
+        let form = if positive {
+            &mut self.ge[i]
+        } else {
+            self.le[i]
+                .as_mut()
+                .expect("negative multiplier needs a `<=` row")
+        };
+        reduce_form(w, form, entries, !positive, crisp, &mut self.tokens)?;
+        Ok(form.id)
+    }
 }
 
 /// Why [`emit_prooflog`] could not finish writing a proof.
@@ -310,18 +259,16 @@ pub(super) fn conclude_infeasible(
     used_axiom: bool,
     logged_solution: bool,
 ) -> Result<ProofSummary, ProofEmitError> {
-    use num_bigint::BigInt;
-    use num_traits::Zero;
     w.raw("output NONE;")?;
     let lb = match ub {
         Some(u) => {
-            let lb = BigInt::from(*u.numer()) + objective_offset;
+            let lb = i128::from(*u.numer()) + i128::from(objective_offset);
             w.raw(&format!("conclusion BOUNDS {lb} INF;"))?;
             lb
         }
         None => {
             w.raw("conclusion BOUNDS INF INF;")?;
-            BigInt::zero()
+            0
         }
     };
     w.raw("end pseudo-Boolean proof;")?;
@@ -374,11 +321,8 @@ pub fn emit_prooflog(
     opb: &mut dyn Write,
     pbp: &mut dyn Write,
 ) -> Result<ProofSummary, ProofEmitError> {
-    use crate::prooflog::{
-        BigRational, PbpWriter, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
-    };
-    use num_bigint::BigInt;
-    use num_traits::{One, Signed, Zero};
+    use crate::prooflog::{PbpWriter, ScaledSum, opb_rows, write_opb};
+    use num_traits::Signed;
 
     let matrix = problem.matrix;
     let nv = obj.len();
@@ -405,87 +349,36 @@ pub fn emit_prooflog(
     // non-negative multiplier matches the sign of the (signed) dual.
     let mut rows = opb_rows(matrix, &derived);
 
-    // One constraint's pol forms: the `>=` row (`coeffs`/`rhs`) and, for an
-    // equality, the `<=` row (`neg_coeffs`/`neg_rhs` = the `>=` form negated).
-    // Row proof ids live in `rows` (`ge_id`/`le_id`); the reduced-constraint map
-    // below seeds its entries from these.
-    struct CConstr {
-        coeffs: Vec<(usize, BigInt)>,
-        neg_coeffs: Vec<(usize, BigInt)>,
-        rhs: BigInt,
-        neg_rhs: BigInt,
-    }
-    let cterms: Vec<CConstr> = (0..nc)
-        .map(|i| {
-            let cid = ConstraintId(i as u32);
-            let coeffs: Vec<(usize, BigInt)> = matrix
-                .row(cid)
-                .map(|(j, a)| (j.0 as usize, BigInt::from(a)))
-                .collect();
-            let rhs = BigInt::from(matrix.rhs(cid));
-            let (neg_coeffs, neg_rhs) = match rows.le_id[i] {
-                Some(_) => {
-                    let neg: Vec<(usize, BigInt)> = coeffs.iter().map(|(j, a)| (*j, -a)).collect();
-                    (neg, -&rhs)
-                }
-                None => (Vec::new(), BigInt::zero()),
-            };
-            CConstr {
-                coeffs,
-                neg_coeffs,
-                rhs,
-                neg_rhs,
-            }
-        })
-        .collect();
     // Reduced-constraint map: the latest reduced form of each row's `>=`
-    // orientation and (for an equality) its `<=` orientation, seeded to the
-    // original rows. Every reduction (a group's or the final bound's) folds the
-    // crisp literals fixed since the row was last reduced and rewrites the entry
-    // to the new proof id, so a later `pol` references the row already reduced by
-    // the crisp closure — no reconstruction, no fold accounting.
-    let mut red_ge: Vec<ReducedRow> = (0..nc)
-        .map(|i| {
-            (
-                rows.ge_id[i],
-                cterms[i].coeffs.clone(),
-                cterms[i].rhs.clone(),
-            )
-        })
-        .collect();
-    let mut red_le: Vec<Option<ReducedRow>> = (0..nc)
-        .map(|i| {
-            rows.le_id[i].map(|le| (le, cterms[i].neg_coeffs.clone(), cterms[i].neg_rhs.clone()))
-        })
-        .collect();
+    // side and (for an equality) its `<=` side, seeded to the original rows.
+    // Every reduction (a group's or the final bound's) folds the crisp literals
+    // fixed since the row was last reduced and moves the entry to the new proof
+    // id, so a later `pol` references the row already reduced by the crisp
+    // closure.
+    let mut forms = RowForms {
+        ge: rows.ge_id.iter().map(|&id| RowForm::new(id)).collect(),
+        le: rows.le_id.iter().map(|id| id.map(RowForm::new)).collect(),
+        tokens: Vec::new(),
+    };
+    let int = Rational::from_integer;
+    let x = |k: usize| format!("x{}", k + 1);
+    let not_x = |k: usize| format!("~x{}", k + 1);
     // Bridge effective-objective coefficients up to the real objective: a
     // positive gap `obj_k − eff_obj_k` by `x_k >= 0`, a negative one (a negative
     // coefficient clamped toward 0) by `~x_k >= 0`, i.e. `−x_k >= −1`, so every
     // multiplier is non-negative. A column in `fixed` is skipped: the reduced
-    // rows substitute it out, and the final bound lifts it from 0 to `d·obj_k`
+    // rows substitute it out, and the final bound lifts it from 0 to `obj_k`
     // in one step, so bridging it as well would price its gap twice.
-    let add_bridge = |b: &mut PolBuilder, d: &BigInt, fixed: &[Option<bool>]| {
+    let add_bridge = |sum: &mut ScaledSum, fixed: &[Option<bool>]| {
         for k in 0..nv {
             if fixed.get(k).copied().flatten().is_some() {
                 continue;
             }
             let gap = obj[k] - eff_obj[k];
             if gap > 0 {
-                let co = [(k, BigInt::from(1))];
-                let t = Term {
-                    token: format!("x{}", k + 1),
-                    coeffs: &co,
-                    rhs: BigInt::zero(),
-                };
-                b.add(&t, &(d * BigInt::from(gap)));
+                sum.add(x(k), int(gap));
             } else if gap < 0 {
-                let co = [(k, BigInt::from(-1))];
-                let t = Term {
-                    token: format!("~x{}", k + 1),
-                    coeffs: &co,
-                    rhs: BigInt::from(-1),
-                };
-                b.add(&t, &(d * BigInt::from(-gap)));
+                sum.add(not_x(k), int(-gap));
             }
         }
     };
@@ -581,7 +474,7 @@ pub fn emit_prooflog(
         learned_ids.push(id);
         if let Some(c) = entry.row {
             rows.ge_id[c.0 as usize] = id;
-            red_ge[c.0 as usize].0 = id;
+            forms.ge[c.0 as usize].id = id;
         }
     }
 
@@ -594,37 +487,28 @@ pub fn emit_prooflog(
     let mut logged_solution = false;
     // The cutoff constraint's reduced form (map entry): its pbp id, coeffs, rhs,
     // reduced by the crisp prefix as the group `pol`s consume it.
-    let mut red_ub: Option<ReducedRow> = None;
-    // Scratch for `reduce_cached`, emptied after each row it reduces.
-    let mut reduce_scratch = crate::prooflog::PolBuilder::new(nv);
+    let mut red_ub: Option<RowForm> = None;
     if let Some(ubv) = ub {
         if *ubv.denom() != 1 {
             return Err(ProofEmitError::FractionalUpperBound(ubv));
         }
-        let rhs = BigInt::one() - BigInt::from(*ubv.numer());
-        let coeffs: Vec<(usize, BigInt)> = obj
-            .iter()
-            .enumerate()
-            .filter(|&(_, &o)| o != 0)
-            .map(|(j, &o)| (j, BigInt::from(-o)))
-            .collect();
         let id = match incumbent {
             Some(assignment) => {
                 logged_solution = true;
                 let bits = slack_bits_at(learned, assignment);
-                w.solution_improving(assignment, &bits, &BigInt::from(*ubv.numer()))?
+                w.solution_improving(assignment, &bits, *ubv.numer())?
             }
             None => {
                 let mut body = String::new();
-                for (j, c) in &coeffs {
-                    body.push_str(&format!(" {} x{}", c, j + 1));
+                for (j, &o) in obj.iter().enumerate().filter(|&(_, &o)| o != 0) {
+                    body.push_str(&format!(" {} x{}", -i128::from(o), j + 1));
                 }
-                body.push_str(&format!(" >= {rhs}"));
+                body.push_str(&format!(" >= {}", 1 - i128::from(*ubv.numer())));
                 used_axiom = true;
                 w.axiom(&body)?
             }
         };
-        red_ub = Some((id, coeffs, rhs));
+        red_ub = Some(RowForm::new(id));
     }
 
     // ---- per-group rc-fixing certificates ----
@@ -638,8 +522,8 @@ pub fn emit_prooflog(
     // re-derives the propagation itself; the tag only fixes the interleave.
     // Current crisp assignment for row reduction: `Some((value, derived-unit id))`
     // for every variable fixed by an earlier group or forced by bound consistency.
-    // `reduce_row` substitutes these into the rows the group dual prices.
-    let mut crisp: Vec<Option<(bool, usize)>> = vec![None; nv];
+    // `reduce_form` substitutes these into the rows the group dual prices.
+    let mut crisp = Crisp::new(nv);
     let mut bc_unit_id: Vec<Option<usize>> = vec![None; nv];
     // Constraint id of each rc-fixing's derived `rup` unit. Kept separate from
     // `bc_unit_id`: group `pol`s floor rc-fixed co-variables (matching the
@@ -670,7 +554,7 @@ pub fn emit_prooflog(
                 };
                 let id = w.rup(&format!("{lit} >= 1"))?;
                 bc_unit_id[ji] = Some(id);
-                crisp[ji] = Some((vv, id));
+                crisp.fix(ji, vv, id);
             }
         }};
     }
@@ -687,38 +571,24 @@ pub fn emit_prooflog(
         // Emit every BC fact forced before this group as a `rup` unit; they enter
         // `crisp` so the reduced rows below substitute them.
         emit_bc_up_to!(group.prefix_len());
-        // Group dual: clear denominators and form D·slack.
-        let slacks: Vec<Rational> = (0..nc).map(|i| group.multiplier(i)).collect();
-        let d = denom_lcm(slacks.iter().copied());
-        let m: Vec<BigInt> = slacks
-            .iter()
-            .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
-            .collect();
-        // Reduce each participating row and the ub axiom by the literals fixed
-        // since they were last reduced, updating the reduced-constraint map
-        // (reduce-from-previous: earlier groups' substitutions already zeroed
+        // Group dual. Reduce each participating row and the cutoff by the
+        // literals fixed since they were last reduced, updating the
+        // reduced-constraint map (earlier groups' substitutions already zeroed
         // their columns, so only this prefix's new fixings are folded now). The
-        // stored group dual is a dual of that reduced LP, so its multipliers price
-        // these reduced rows; the group's own fixings stay free.
-        for i in 0..nc {
-            if m[i].is_zero() {
-                continue;
-            }
-            if m[i].is_positive() {
-                reduce_cached(&mut w, &mut reduce_scratch, &mut red_ge[i], &crisp)?;
-            } else {
-                let le = red_le[i]
-                    .as_mut()
-                    .expect("negative multiplier needs a `<=` row");
-                reduce_cached(&mut w, &mut reduce_scratch, le, &crisp)?;
+        // stored group dual is a dual of that reduced LP, so its multipliers
+        // price these reduced rows; the group's own fixings stay free.
+        let slacks: Vec<Rational> = (0..nc).map(|i| group.multiplier(i)).collect();
+        let mut sum = ScaledSum::default();
+        for (i, s) in slacks.iter().enumerate() {
+            if *s.numer() != 0 {
+                let id = forms.reduce(&mut w, matrix, i, s.is_positive(), &crisp)?;
+                sum.add(id.to_string(), s.abs());
             }
         }
-        reduce_cached(
-            &mut w,
-            &mut reduce_scratch,
-            red_ub.as_mut().unwrap(),
-            &crisp,
-        )?;
+        let ub_form = red_ub.as_mut().unwrap();
+        let ub_entries = obj.iter().copied().enumerate();
+        reduce_form(&mut w, ub_form, ub_entries, true, &crisp, &mut forms.tokens)?;
+        sum.add(ub_form.id.to_string(), int(1));
 
         // Already derived as a BC `rup` unit with the same value (the variable
         // is both BC-forced and rc-fixed): the literal is in the database and
@@ -726,8 +596,8 @@ pub fn emit_prooflog(
         // between the two (a later solve's row forcing the literal an earlier
         // rc-fixing ruled out), and the fixing's derivation is what the
         // refutation needs, so it is still derived.
-        let pending = |crisp: &[Option<(bool, usize)>], ji: usize, v: bool| {
-            !(bc_unit_id[ji].is_some() && crisp[ji].map(|(value, _)| value) == Some(v))
+        let pending = |crisp: &Crisp, ji: usize, v: bool| {
+            !(bc_unit_id[ji].is_some() && crisp.value[ji].map(|(value, _)| value) == Some(v))
         };
         if !group
             .fixings()
@@ -736,39 +606,12 @@ pub fn emit_prooflog(
         {
             continue;
         }
-        // One `pol` per group: `Σ m_i · reduced_row_i + D · reduced_ub`, the
-        // group dual's bound against the cutoff. Every variable the group fixes
-        // has a reduced cost above the gap it leaves, so this one constraint
-        // propagates each fixing, and each is then a `rup` unit. VeriPB checks
-        // that it does; the emitter does not.
-        let mut b = PolBuilder::new(nv);
-        for i in 0..nc {
-            if m[i].is_zero() {
-                continue;
-            }
-            let (id, coeffs, rhs) = if m[i].is_positive() {
-                &red_ge[i]
-            } else {
-                red_le[i]
-                    .as_ref()
-                    .expect("negative multiplier needs a `<=` row")
-            };
-            let t = Term {
-                token: format!("{id}"),
-                coeffs,
-                rhs: rhs.clone(),
-            };
-            b.add(&t, &m[i].abs());
-        }
-        let (uid, ucoeffs, urhs) = red_ub.as_ref().unwrap();
-        let t = Term {
-            token: format!("{uid}"),
-            coeffs: ucoeffs,
-            rhs: urhs.clone(),
-        };
-        b.add(&t, &d);
-        let prog = b.finish(None);
-        w.pol(&prog)?;
+        // One `pol` per group: `Σ slack_i · reduced_row_i + reduced_ub`, scaled
+        // to integers, the group dual's bound against the cutoff. Every variable
+        // the group fixes has a reduced cost above the gap it leaves, so this
+        // one constraint propagates each fixing, and each is then a `rup` unit.
+        // VeriPB checks that it does; the emitter does not.
+        w.pol(&sum.render(false))?;
         for &(j, v) in group.fixings() {
             let ji = j.0 as usize;
             if !pending(&crisp, ji, v) {
@@ -781,7 +624,7 @@ pub fn emit_prooflog(
             };
             let id = w.rup(&format!("{lit} >= 1"))?;
             rc_unit_id[ji] = Some(id); // the `rup` unit, for the final fold
-            crisp[ji] = Some((v, id));
+            crisp.fix(ji, v, id);
         }
     }
     // Flush any BC facts forced only by the last group's fixings (tag beyond every
@@ -809,57 +652,31 @@ pub fn emit_prooflog(
                 // contributes no residual and a free one is cancelled against
                 // `x_k >= 0` / `~x_k >= 0`. One `pol`, checked by VeriPB.
                 Some(ray) => {
-                    let dscale = denom_lcm(ray.iter().copied());
-                    let m: Vec<BigInt> = ray
-                        .iter()
-                        .map(|&r| (rat_to_big(r) * BigRational::from(dscale.clone())).to_integer())
-                        .collect();
-                    for i in 0..nc {
-                        if m[i].is_zero() {
+                    let mut sum = ScaledSum::default();
+                    let mut support = vec![false; nv];
+                    for (i, r) in ray.iter().enumerate() {
+                        if *r.numer() == 0 {
                             continue;
                         }
-                        if m[i].is_positive() {
-                            reduce_cached(&mut w, &mut reduce_scratch, &mut red_ge[i], &crisp)?;
-                        } else {
-                            let le = red_le[i]
-                                .as_mut()
-                                .expect("negative Farkas multiplier needs a `<=` row");
-                            reduce_cached(&mut w, &mut reduce_scratch, le, &crisp)?;
+                        let id = forms.reduce(&mut w, matrix, i, r.is_positive(), &crisp)?;
+                        sum.add(id.to_string(), r.abs());
+                        for (j, _) in matrix.row(ConstraintId(i as u32)) {
+                            support[j.0 as usize] = true;
                         }
                     }
-                    let mut b = PolBuilder::new(nv);
-                    for i in 0..nc {
-                        if m[i].is_zero() {
-                            continue;
-                        }
-                        let (id, coeffs, rhs) = if m[i].is_positive() {
-                            &red_ge[i]
-                        } else {
-                            red_le[i]
-                                .as_ref()
-                                .expect("negative Farkas multiplier needs a `<=` row")
-                        };
-                        b.add(
-                            &Term {
-                                token: format!("{id}"),
-                                coeffs,
-                                rhs: rhs.clone(),
-                            },
-                            &m[i].abs(),
-                        );
-                    }
-                    // Drive every residual variable coefficient to zero against its
-                    // box bound, leaving a term-free `0 >= B` with `B > 0`.
-                    for k in 0..nv {
-                        let residual = b.coeff(k).clone();
-                        prooflog_floor_var(&mut b, k, &residual);
-                    }
-                    if b.tokens_is_empty() {
+                    if sum.is_empty() {
                         // A ray with no surviving rows cannot witness a
                         // contradiction; fall back to the `rup` refutation.
                         w.rup(">= 1")?;
                     } else {
-                        let prog = b.finish(None);
+                        // Weaken every free column of the priced rows, leaving
+                        // a term-free `0 >= B` with `B > 0`. Weakening a
+                        // column is adding its box bound with the coefficient
+                        // it has, which the checker knows and we need not.
+                        let mut prog = sum.render(false);
+                        for k in (0..nv).filter(|&k| support[k] && crisp.is_free(k)) {
+                            prog.push_str(&format!(" {} w", x(k)));
+                        }
                         w.pol(&prog)?;
                     }
                 }
@@ -881,137 +698,83 @@ pub fn emit_prooflog(
     // its derived unit `x_k >= 1`, plus a trivial `x_k >= 0` lift for forced-to-0
     // and each free variable floored by its reduced cost — the `verify_dual`
     // identity over the reduced LP. No reconstruction and no fold accounting: with
-    // the fixed columns gone, a forced-to-1 variable banks the *full* `d·obj_k`
+    // the fixed columns gone, a forced-to-1 variable banks the *full* `obj_k`
     // directly, so `δ_∅` lands exactly. The emitter only logs; VeriPB verifies.
     let slacks: Vec<Rational> = (0..nc)
         .map(|i| to_r(rc.rc_slack(ConstraintId(i as u32))))
         .collect();
-    let reported = rat_to_big(final_bound).ceil().to_integer();
-    let d = denom_lcm(slacks.iter().copied());
-    let m: Vec<BigInt> = slacks
-        .iter()
-        .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
-        .collect();
+    // `ceil(δ_∅)`, from the solver's bound.
+    let reported: i128 = {
+        let (n, d) = (
+            i128::from(*final_bound.numer()),
+            i128::from(*final_bound.denom()),
+        );
+        -((-n).div_euclid(d))
+    };
     // Complete the map: reduce every priced row by whatever crisp literal it has
     // not yet folded (a row no group touched is reduced here for the first time).
-    for i in 0..nc {
-        if m[i].is_zero() {
-            continue;
-        }
-        if m[i].is_positive() {
-            reduce_cached(&mut w, &mut reduce_scratch, &mut red_ge[i], &crisp)?;
-        } else {
-            let le = red_le[i]
-                .as_mut()
-                .expect("negative multiplier needs a `<=` row");
-            reduce_cached(&mut w, &mut reduce_scratch, le, &crisp)?;
+    let mut sum = ScaledSum::default();
+    for (i, s) in slacks.iter().enumerate() {
+        if *s.numer() != 0 {
+            let id = forms.reduce(&mut w, matrix, i, s.is_positive(), &crisp)?;
+            sum.add(id.to_string(), s.abs());
         }
     }
-    let mut b = PolBuilder::new(nv);
-    for i in 0..nc {
-        if m[i].is_zero() {
-            continue;
-        }
-        let (id, coeffs, rhs) = if m[i].is_positive() {
-            &red_ge[i]
-        } else {
-            red_le[i]
-                .as_ref()
-                .expect("negative multiplier needs a `<=` row")
-        };
-        b.add(
-            &Term {
-                token: format!("{id}"),
-                coeffs,
-                rhs: rhs.clone(),
-            },
-            &m[i].abs(),
-        );
-    }
-    add_bridge(&mut b, &d, bc_closure);
-    // Lift each variable's coefficient to `d·obj_k`. A forced-to-1 variable banks
-    // `d·obj_k` on its derived unit `x_k >= 1`; a forced-to-0 one lifts off the
+    add_bridge(&mut sum, bc_closure);
+    // Lift each variable's coefficient to `obj_k`. A forced-to-1 variable banks
+    // `obj_k` on its derived unit `x_k >= 1`; a forced-to-0 one lifts off the
     // trivial `x_k >= 0` (banking nothing, since its column is already reduced
     // out); a free one is floored by its reduced cost. A variable the solver
     // reports as forced but for which no derived unit was logged is missing
     // provenance — a hard error, never floored over.
     //
-    // A negative objective column (`d·obj_k < 0`) needs the complement axiom: a
-    // `pol` multiplier is non-negative, so the derived unit / box axiom whose
-    // coefficient shares the sign of `d·obj_k` is priced by `|d·obj_k|`. The
-    // banked bound is identical — for a negative column the objective term is
+    // A negative objective column needs the complement axiom: a `pol`
+    // multiplier is non-negative, so the derived unit / box axiom whose
+    // coefficient shares the sign of `obj_k` is priced by `|obj_k|`. The banked
+    // bound is identical — for a negative column the objective term is
     // minimized at `x_k = 1`, so a forced-to-1 variable's box upper bound banks
-    // the same `d·obj_k` the (positive-only) derived unit would.
+    // the same `obj_k` the (positive-only) derived unit would.
     for (k, &ok) in obj.iter().enumerate() {
-        let d_obj_k = &d * BigInt::from(ok);
         match bc_closure.get(k).copied().flatten() {
-            Some(true) => {
+            Some(value) => {
                 // `uid` is required as the forcing's provenance even when the
-                // negative-column branch banks off the box instead.
-                let uid = crisp[k].map(|(_, id)| id).ok_or_else(|| {
+                // branch taken banks off a box axiom instead.
+                let uid = crisp.value[k].map(|(_, id)| id).ok_or_else(|| {
                     ProofEmitError::self_check(format!(
                         "converged crisp var x{} lacks a derived unit",
                         k + 1
                     ))
                 })?;
-                if d_obj_k.is_positive() {
-                    let co = [(k, BigInt::from(1))];
-                    b.add(
-                        &Term {
-                            token: format!("{uid}"),
-                            coeffs: &co,
-                            rhs: BigInt::one(),
-                        },
-                        &d_obj_k,
-                    );
-                } else if d_obj_k.is_negative() {
-                    // Box upper bound `x_k <= 1` as `~x_k >= 0` (`-x_k >= -1`),
-                    // priced by `|d·obj_k|`: banks `d·obj_k` on both coeff and rhs.
-                    let co = [(k, BigInt::from(-1))];
-                    b.add(
-                        &Term {
-                            token: format!("~x{}", k + 1),
-                            coeffs: &co,
-                            rhs: BigInt::from(-1),
-                        },
-                        &(-&d_obj_k),
-                    );
-                }
-            }
-            Some(false) => {
-                let uid = crisp[k].map(|(_, id)| id).ok_or_else(|| {
-                    ProofEmitError::self_check(format!(
-                        "converged crisp var x{} lacks a derived unit",
-                        k + 1
-                    ))
-                })?;
-                if d_obj_k.is_positive() {
-                    let co = [(k, BigInt::from(1))];
-                    b.add(
-                        &Term {
-                            token: format!("x{}", k + 1),
-                            coeffs: &co,
-                            rhs: BigInt::zero(),
-                        },
-                        &d_obj_k,
-                    );
-                } else if d_obj_k.is_negative() {
-                    // Derived unit `~x_k >= 1` (`-x_k >= 0`), priced by
-                    // `|d·obj_k|`: banks nothing (rhs 0), matching x_k = 0.
-                    let co = [(k, BigInt::from(-1))];
-                    b.add(
-                        &Term {
-                            token: format!("{uid}"),
-                            coeffs: &co,
-                            rhs: BigInt::zero(),
-                        },
-                        &(-&d_obj_k),
-                    );
-                }
+                let token = match (value, ok > 0) {
+                    _ if ok == 0 => continue,
+                    // `x_k >= 1` banks `obj_k`.
+                    (true, true) => uid.to_string(),
+                    // `~x_k >= 0` (`-x_k >= -1`) banks `obj_k < 0`.
+                    (true, false) => not_x(k),
+                    // `x_k >= 0` banks nothing, matching `x_k = 0`.
+                    (false, true) => x(k),
+                    // `~x_k >= 1` (`-x_k >= 0`) banks nothing.
+                    (false, false) => uid.to_string(),
+                };
+                sum.add(token, int(ok.abs()));
             }
             None => {
-                let residual = b.coeff(k) - &d_obj_k;
-                prooflog_floor_var(&mut b, k, &residual);
+                // The column's coefficient so far is `obj_k + rc_k`: the dual's
+                // `Σ slack_i·a_ik = eff_obj_k + rc_k` (`rc_k = rc0 − rc1`, the
+                // signed reduced cost) plus the bridge. A column the reduced
+                // rows folded out (crisp, outside the closure) has only the
+                // bridge, as if `rc_k = −eff_obj_k`. The box axiom against
+                // `rc_k`'s sign takes the excess off.
+                let rc_k = if crisp.is_free(k) {
+                    to_r(rc.rc_signed(VarId(k as u32)))
+                } else {
+                    -int(eff_obj[k])
+                };
+                if rc_k.is_positive() {
+                    sum.add(not_x(k), rc_k);
+                } else if rc_k.is_negative() {
+                    sum.add(x(k), -rc_k);
+                }
             }
         }
     }
@@ -1023,19 +786,18 @@ pub fn emit_prooflog(
     // instead would be claiming the logged solution does not exist, and VeriPB
     // rejects it on exactly those grounds.
     let lb = match ub.filter(|_| logged_solution) {
-        Some(u) if reported > BigInt::from(*u.numer()) => BigInt::from(*u.numer()),
+        Some(u) if reported > i128::from(*u.numer()) => i128::from(*u.numer()),
         _ => reported,
-    } + objective_offset;
+    } + i128::from(objective_offset);
     // `δ_∅` may collapse to 0 (all multipliers zero), leaving nothing to combine.
     // The claim `obj >= 0` is still vacuously true, but the conclusion is checked
     // against the constraint database, which for a model with no rows is empty, so
     // derive the trivially-true empty constraint to carry it. Otherwise emit the
     // reconstructed `pol` and let VeriPB check it.
-    if b.tokens_is_empty() {
+    if sum.is_empty() {
         w.rup(">= 0")?;
     } else {
-        let prog = b.finish(Some(&d));
-        w.pol(&prog)?;
+        w.pol(&sum.render(true))?;
     }
     // A bound past the objective's range over the box: the derived constraint
     // has a right-hand side above its coefficient sum, so it propagates to a

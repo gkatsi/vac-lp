@@ -191,7 +191,7 @@ pub fn verify_proof(
     let reported = if summary.infeasible && checked.is_none() {
         None
     } else {
-        Some(summary.lower_bound.clone())
+        Some(BigInt::from(summary.lower_bound))
     };
     if reported != checked {
         return ProofCheck::Rejected {
@@ -204,7 +204,7 @@ pub fn verify_proof(
     }
     ProofCheck::Verified {
         used_unchecked_axiom: summary.used_unchecked_axiom,
-        lower_bound: summary.lower_bound.clone(),
+        lower_bound: BigInt::from(summary.lower_bound),
         infeasible: summary.infeasible,
     }
 }

@@ -1391,8 +1391,7 @@ fn a_logged_solution_clamps_the_conclusion_to_its_own_cutoff() {
         let summary = s.write_prooflog(&mut opb, &mut pbp).expect("prooflog");
         assert!(summary.logged_solution, "the cutoff is derived");
         assert_eq!(
-            summary.lower_bound,
-            num_bigint::BigInt::from(4),
+            summary.lower_bound, 4,
             "clamped to the cutoff the solution justifies"
         );
         (

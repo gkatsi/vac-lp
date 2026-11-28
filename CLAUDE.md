@@ -165,7 +165,9 @@ terminology specific to this codebase, unless necessary to express yourself.
 ## Key invariants
 
 - **Node consistency**: after every EPT, `rc0(j) ≥ 0` and `rc1(j) ≥ 0` for all j.
-- **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} + signed_rc[j] = obj[j]` for all j.
+- **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} = obj[j] + rc[j]` for all j, with
+  `obj` the solver's effective objective and `rc[j] = rc0(j) − rc1(j)`: a positive
+  `rc[j]` means the rows over-price `x_j`, so setting it to 0 costs `rc[j]`.
 - **Lower bound**: `delta_zero ≤ IP_opt` always (the integer optimum); it increases
   monotonically. Pure EPT keeps `delta_zero ≤ LP_opt`, but **bound-consistency forcing is
   integer reasoning** — it can round a fractional variable to an integer (e.g. `x≤0.5 ⇒ x=0`)

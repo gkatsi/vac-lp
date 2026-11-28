@@ -60,10 +60,7 @@ is derived for the clamped objective and lifted to the real one by
 objectives' constants, so the lifted bound is the one the solver reports.
 
 The final bound `pol` prices the complement axiom (`~x_k`) for a negative
-`d·obj_k`, and `PolBuilder::finish` performs its ceiling division on the
-literal-normalized form, so a negative accumulated coefficient divides with
-VeriPB's `d`-rule semantics. The conclusion bound is stated on the original
-objective.
+`obj_k`. The conclusion bound is stated on the original objective.
 
 Both inequalities and equalities are supported. Inequalities are emitted as one
 `>=` OPB row. Equalities are emitted as two rows: the original `>=` row and the
@@ -131,6 +128,29 @@ exact sum that does not fit is rounded to a coarser grid,
 so it derives the exact value and the conclusion states the weaker
 `ceil(δ_∅)`. Proof rendering may still reduce rows algebraically when
 producing compact VeriPB steps.
+
+In the final `pol`, a free column is floored by the solver's reduced cost:
+its coefficient in the dual sum is `obj_k + rc_k` (`rc_k = rc0 − rc1`, so
+`Σ_i y_i a_ik = c_k + rc_k`), and `rc_k` copies of `~x_k >= 0` (or `−rc_k` of
+`x_k >= 0`) take the excess off. The emitter does not add up the columns
+itself.
+
+### Number widths
+
+No number in the proof is wider than 64 bits, and the emitter does no wide
+arithmetic: the checker does it. A `pol` with rational multipliers `q_t` is
+scaled by `D = lcm(den q_t)`, which on the rational backend reaches 139 bits.
+Neither `D` nor `D·q_t` is formed. Terms are grouped by denominator, each group
+is summed with its numerators, and the group is multiplied by `D/den`, written
+as a chain `f1 * f2 * …` of 64-bit factors over a pairwise coprime basis of the
+denominators. For the dyadic backend the basis is a single power of two, so a
+group is an exponent class. The final division by `D` is a chain of `d` steps,
+because `⌈⌈x/a⌉/b⌉ = ⌈x/ab⌉` holds for VeriPB's literal-normalized division.
+A reduced row is cited by id and reduced by axioms whose multipliers are the
+row's own coefficients, so the emitter keeps no copy of the rows: it keeps,
+for each row, the id of its latest reduced form and how many crisp literals
+that form has folded. The bound in the conclusion is `ceil(δ_∅)` from the
+solver's bound.
 
 ## Integer Bounds and Folding
 
@@ -309,8 +329,10 @@ direction that `compute_step_size` reported infeasible is a non-negative
 combination of the rows (`m[i] = eq_weight(i) − slack_coeff(i)`; at infeasibility
 no hard cap bounds the step, so every inequality's `slack_coeff` is `≤ 0`, making
 `−slack_coeff(i) ≥ 0` a valid Farkas multiplier on the `>=` row). The emitter
-prices each row reduced by the crisp closure, floors every residual variable to
-its box bound, and derives a `0 >= positive` contradiction. `write_prooflog`
+prices each row reduced by the crisp closure and weakens (`x_k w`) every free
+column of the priced rows, deriving a `0 >= positive` contradiction. Weakening
+adds the column's box bound with the coefficient it has in the sum, which
+VeriPB knows, so the emitter need not add up the columns. `write_prooflog`
 declines with `ProofLogError::Infeasible` only when the ray was not captured
 (provenance missing) — never merely because the conflict was an LP one.
 

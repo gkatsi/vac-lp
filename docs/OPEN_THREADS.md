@@ -578,6 +578,21 @@ Other queues, not repeated here:
 
 ## Engineering
 
+### Two API-fuzzer findings (2026-11-28)
+- **Status:** found 2026-11-28 in a 20-minute campaign (seed 20261128,
+  202k runs, 6.9 M proofs, none rejected); both reproduce at b5f65f7c, before
+  the emitter change that campaign tested. Not investigated.
+- **What:** `InvalidLpDual`: the pure-LP dual the harness rebuilds from the
+  exported duals misses the reported bound (seed 20261456, about 600 variants
+  of a few seeds; on rational it reproduces as `CertificateNotCollected`;
+  the rational campaign, seed 20261129, found it too, seed 20273223).
+  `BoundDecreased`: a repeated solve reports a lower bound (seed 20303530).
+- **Evidence:** traces in the experiments repository,
+  `2026-11-28-proof-i64/fuzz-findings/`; replay with
+  `vac-api-fuzz --replay TRACE`.
+- **Next:** minimize each, decide whether it is a solver bug or the
+  harness's reconstruction, and keep a fixture.
+
 ### The API fuzzer's tables are narrow
 
 `tools/api-fuzz` generates tables of arity 1 or 2 over binary domains, often
@@ -694,9 +709,9 @@ such failures, and check their proofs.
   memory. `--prooflog` doubles the peak (5.3 → 11.4 GB at 165 rows) in
   `emit_prooflog`, which copies every row into `BigInt` terms twice
   (`NOTEBOOK.md`, "What proof logging costs on long learned rows").
-- **Next:** build a row's reduced form in the emitter only when a
-  reduction first reads it, and drop `cterms`; check the `.pbp` is
-  byte-identical.
+- **Done (2026-11-28):** the emitter keeps no copy of the rows and writes
+  no number wider than 64 bits; `--prooflog` no longer raises the peak
+  (`NOTEBOOK.md`, "The proof emitter without wide integers").
 
 ### Model edits that keep deductions valid
 - **Status:** agreed direction, 2026-11-25; not started.
