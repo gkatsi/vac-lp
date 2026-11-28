@@ -321,8 +321,10 @@ pub fn validate_pure_lp_dual(
         }
     }
 
+    // The dual proves `bound`. The reported bound is that value, or lies below
+    // it when the solver rounded an update of the bound down.
     let reported = to_big(&solver.lower_bound());
-    if bound != reported {
+    if bound < reported || (bound > reported && solver.bound_is_exact()) {
         return Err(DualValidationError::new(format!(
             "dual objective mismatch: reconstructed {bound}, reported {reported}"
         )));

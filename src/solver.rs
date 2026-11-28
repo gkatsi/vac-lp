@@ -3284,6 +3284,15 @@ impl Solver {
         add_rounding_down(to_r(self.rc.delta_zero()), self.objective_sum_negative())
     }
 
+    /// Whether [`lower_bound`](Self::lower_bound) is the exact value of the
+    /// dual the solver holds. It is not after an update of `δ_∅` was rounded
+    /// down (`ReducedCosts::bound_plus`), or when removing the objective shift
+    /// was: the dual then proves a higher bound than the one reported.
+    pub fn bound_is_exact(&self) -> bool {
+        self.rc.bound_loss().is_some_and(num_traits::Zero::is_zero)
+            && checked_add_wide(to_r(self.rc.delta_zero()), self.objective_sum_negative()).is_some()
+    }
+
     /// How the most recent solve established infeasibility, or `None` if it did
     /// not report infeasibility. Distinguishes a bound-consistency conflict (a
     /// `rup` refutation) from an elementary-projection / LP conflict (a Farkas

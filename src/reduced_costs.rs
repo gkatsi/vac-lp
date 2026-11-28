@@ -263,6 +263,11 @@ impl ReducedCosts {
     /// range — rejects every later step whose gain has a finer exponent, at any
     /// step size. `None` when even the rounded sum does not fit.
     ///
+    /// Flooring δ_∅ can take off more than a small `inc` adds. A non-negative
+    /// `inc` then keeps δ_∅ as it was: the dual after the update proves its
+    /// value before it plus `inc`, which is at least δ_∅. A negative `inc`
+    /// lowers the bound the dual proves, and the rounded sum stands.
+    ///
     /// [`bound_loss`]: Self::bound_loss
     pub fn bound_plus(&self, inc: ActiveScalar) -> Option<BoundUpdate> {
         if let Some(value) = self.delta_zero.checked_add(inc) {
@@ -272,10 +277,13 @@ impl ReducedCosts {
             });
         }
         let p = grid_bits(self.delta_zero.abs_upper_f64() + inc.abs_upper_f64());
-        let value = self
+        let mut value = self
             .delta_zero
             .floor_to_grid(p)?
             .checked_add(inc.floor_to_grid(p)?)?;
+        if inc >= ActiveScalar::zero() && value < self.delta_zero {
+            value = self.delta_zero;
+        }
         Some(BoundUpdate {
             value,
             rounded_from: Some((self.delta_zero, inc)),

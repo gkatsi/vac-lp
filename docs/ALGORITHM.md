@@ -1879,6 +1879,9 @@ can still reach the bottom of its significand (on domset-mw19-18, 63 bits at
 δ_∅ and the increment are each floored to the grid `2^-p` that a bound of this
 magnitude leaves room for (`p = 61 − bitlen(|δ_∅|) − 4`), and added. This only
 lowers δ_∅, by under `2^(1−p)` per rounding; the dual proves the exact value.
+Flooring δ_∅ can take off more than a small increment adds; a non-negative
+increment then leaves δ_∅ unchanged, since the dual after the update proves at
+least the value before it.
 Without it every later step whose gain has a finer exponent fails its precheck
 at any step size, and each such step runs the full representable-step search
 (up to some 200 prechecks) before it is discarded. The text output's
