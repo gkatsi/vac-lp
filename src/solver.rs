@@ -339,6 +339,12 @@ pub enum IterPhase {
     VacStep,
     /// VAC outer theta-level pass completed.
     Vac,
+    /// The oracle was asked for a direction at a level's fixpoint.
+    /// [`IterationInfo::direction`] says whether it returned one.
+    Oracle,
+    /// The oracle was asked for a direction on a rung of the ladder tried
+    /// where the restarts would end the solve.
+    OracleStall,
 }
 
 /// Progress snapshot reported by [`Solver::solve_verbose`] after each event.
@@ -359,6 +365,9 @@ pub struct IterationInfo {
     pub ticks_delta: u64,
     /// Number of variables fixed by reduced-cost fixing so far in this `solve()` call.
     pub num_fixed_literals: usize,
+    /// For an oracle event, whether the oracle returned a direction; false
+    /// for the others.
+    pub direction: bool,
 }
 
 /// Why the solver stopped.
@@ -1820,6 +1829,7 @@ impl Solver {
             &mut self.rc,
             &mut ticks,
             &mut |event| {
+                let mut direction = false;
                 let (phase, bound, theta, total_ticks, num_fixed) = match event {
                     VacEvent::Foic {
                         bound,
@@ -1843,6 +1853,22 @@ impl Solver {
                         ticks: t,
                         num_fixed,
                     } => (IterPhase::Vac, bound, theta, t, num_fixed),
+                    VacEvent::Oracle {
+                        bound,
+                        theta,
+                        ticks: t,
+                        num_fixed,
+                        stall,
+                        direction: found,
+                    } => {
+                        direction = found;
+                        let phase = if stall {
+                            IterPhase::OracleStall
+                        } else {
+                            IterPhase::Oracle
+                        };
+                        (phase, bound, theta, t, num_fixed)
+                    }
                 };
                 let bound = add_rounding_down(bound, bound_offset);
                 // Reporting must never end a solve. A difference these two
@@ -1857,6 +1883,7 @@ impl Solver {
                     ticks: total_ticks,
                     ticks_delta: total_ticks - prev_ticks,
                     num_fixed_literals: num_fixed,
+                    direction,
                 });
                 prev_bound = bound;
                 prev_ticks = total_ticks;

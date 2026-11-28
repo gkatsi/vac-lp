@@ -2013,6 +2013,27 @@ fn main() {
                 IterPhase::FoicStep => "frow",
                 IterPhase::VacStep => "step",
                 IterPhase::Vac => "vac ",
+                IterPhase::Oracle | IterPhase::OracleStall => {
+                    // One line per oracle call: where it was asked, at what
+                    // threshold, whether it found a direction and its cost.
+                    eprintln!(
+                        "orcl {:4}  {:<8} theta={:<12} ({})  direction={:<3}  \
+                         ticks={:>10}  Δticks={:>10}  time={:.3}s",
+                        iter_num,
+                        if info.phase == IterPhase::OracleStall {
+                            "stall"
+                        } else {
+                            "fixpoint"
+                        },
+                        info.theta,
+                        format_rational_decimal(&info.theta),
+                        if info.direction { "yes" } else { "no" },
+                        info.ticks,
+                        info.ticks_delta,
+                        solve_start.elapsed().as_secs_f64(),
+                    );
+                    return;
+                }
             };
             let bound_dec = format_rational_decimal(&info.bound);
             let theta_dec = format_rational_decimal(&info.theta);
@@ -2265,6 +2286,21 @@ fn main() {
                 );
                 if stats.learned_rows > 0 {
                     println!("Learned rows: {}", stats.learned_rows);
+                }
+                let o = &stats.oracle;
+                if o.calls > 0 || o.stall_ladders > 0 {
+                    println!(
+                        "Oracle: calls={} directions={} no_direction={} steps={} ticks={} ({:.1}% of the run) stall_ladders={} rungs={} lsq_passes={}",
+                        o.calls,
+                        o.directions,
+                        o.no_direction,
+                        o.steps,
+                        o.ticks,
+                        100.0 * o.ticks as f64 / solver.ticks_elapsed().max(1) as f64,
+                        o.stall_ladders,
+                        o.stall_rungs,
+                        o.lsq_passes
+                    );
                 }
                 if stats.literal_family_blocks > 0 {
                     println!("Literal chains blocked: {}", stats.literal_family_blocks);

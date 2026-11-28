@@ -148,10 +148,12 @@ Other queues, not repeated here:
   300 iterations: PB11 9.3×, BA_RDC4 7.7×, PB24-opm2 4.2×, fir09 1.8×
   faster), with identical removals. `NOTEBOOK.md`, "Minimization: each call
   reads only what the resolution step changed".
-- **Open, cost:** CSGNaive's 11× ticks per iteration under `step` is the
-  upkeep of learned rows (clause-watch rebuilds, root-cache allowances), not
-  minimization. The step-vs-none corpus comparisons predate the change and
-  are due again before the default decision.
+- **Open, cost:** CSGNaive's 11× ticks per iteration under `step` with
+  `--learn-lsq` was the least-squares stall ladder after the restarts end
+  (18 rungs, 1.4·10⁹ ticks each, no direction), not minimization; at equal
+  iterations `step` costs 2.0×. The ladder has no effective bound (oracle
+  budget 100× the solver). The step-vs-none corpus comparisons predate the
+  incremental passes and are due again before the default decision.
 - **Decision pending:** whether `step` becomes the default, with or without
   `--learn-lsq`. It costs the same per iteration under both.
 

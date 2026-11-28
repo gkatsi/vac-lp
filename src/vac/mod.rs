@@ -129,6 +129,18 @@ pub enum VacEvent {
         ticks: u64,
         num_fixed: usize,
     },
+    /// The oracle was asked for a direction at threshold `theta`, at a
+    /// level's fixpoint or on a rung of the ladder where the restarts end
+    /// (`stall`); `direction` says whether it returned one. A step it gives
+    /// follows as a [`VacEvent::Step`].
+    Oracle {
+        bound: Rational,
+        theta: Rational,
+        ticks: u64,
+        num_fixed: usize,
+        stall: bool,
+        direction: bool,
+    },
 }
 
 /// How the solver established infeasibility. This distinguishes a proof we
@@ -1739,8 +1751,8 @@ pub fn vac_with_stats(
                 // step cannot be applied; either may diverge.
                 macro_rules! oracle_step {
                     ($due:expr, $discard:block, $abandon:block) => {{
-                        if $due
-                            && oracle.direction(
+                        let found = $due && {
+                            let found = oracle.direction(
                                 &oracle_opts,
                                 &OracleSite {
                                     matrix: current(&grown, problem).matrix,
@@ -1752,8 +1764,18 @@ pub fn vac_with_stats(
                                 &mut dir,
                                 ticks,
                                 &mut stats.oracle,
-                            )
-                        {
+                            );
+                            on_event(VacEvent::Oracle {
+                                bound: to_r(rc.delta_zero()),
+                                theta: to_r(theta),
+                                ticks: ticks.elapsed(),
+                                num_fixed: rc_fixed.len(),
+                                stall: false,
+                                direction: found,
+                            });
+                            found
+                        };
+                        if found {
                             let step = match compute_step_size_with_buffers(
                                 &dir,
                                 rc,
@@ -2553,7 +2575,7 @@ pub fn vac_with_stats(
                 let before = ticks.elapsed();
                 root_cache.allowances_at(rc, eps, &mut stall_allowance, ticks);
                 oracle.charge_own(ticks.elapsed() - before, &mut stats.oracle);
-                if oracle.direction(
+                let found = oracle.direction(
                     &oracle_opts,
                     &OracleSite {
                         matrix: current(&grown, problem).matrix,
@@ -2565,7 +2587,16 @@ pub fn vac_with_stats(
                     &mut dir,
                     ticks,
                     &mut stats.oracle,
-                ) {
+                );
+                on_event(VacEvent::Oracle {
+                    bound: to_r(rc.delta_zero()),
+                    theta: to_r(eps),
+                    ticks: ticks.elapsed(),
+                    num_fixed: rc_fixed.len(),
+                    stall: true,
+                    direction: found,
+                });
+                if found {
                     let step = match compute_step_size_with_buffers(
                         &dir,
                         rc,
