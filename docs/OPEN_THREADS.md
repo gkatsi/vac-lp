@@ -137,17 +137,17 @@ Other queues, not repeated here:
   often as they fall; ≥ 2 s runs take 0.91–0.94× the time except plain PB
   (1.05); short runs cost 10–27 %; per iteration 1.18–1.26× under both
   learning schemes.
-- **Open, cost:** the row pass's fitted per-call cost was the per-entry cost
-  of locating tuple indicators, now memoized (`NOTEBOOK.md`, "Implicit-zero
-  lookups read once per analysis", and its successor on the analysis
-  context). Still open: on protein design the reasons pass costs 21.9 ns
-  per entry against a 4-tick price (4× the trace's average on 2TRX), and
-  the row pass still fits poorly (R² 0.26). Re-calibrate both on the
-  current binary before re-pricing. The short-run overhead (10–27 %) has not
-  been re-measured.
-- **Open, bound:** where `none` exhausts the budget, `step` loses bound more
-  often than it gains (plain 2 up / 4 down MaxSAT, 1 / 4 PB; lsq 7 / 16,
-  8 / 12). Not explained: fewer iterations within the budget, or weaker rows.
+- **Re-measured (2026-11-28):** prices stand (both passes within 0.5–1.8×
+  of each trace's average on PB/MaxSAT; the row pass fits per trace). The
+  short-run cost (7–28 % under 0.2 s) is per iteration, not fixed. Of 10
+  budget-limited losses, 2 are fewer iterations and 8 a lower trajectory at
+  equal iterations (`--iteration-budget`). `NOTEBOOK.md`, "Minimization:
+  prices, short runs and budget-limited losses, re-measured".
+- **Open, cost:** `step` minimizes after every resolution step, so where
+  analyses are long it costs 3–11× per iteration (CSGNaive, PB11, PB24-opm2,
+  causal insurance, a correlation-clustering; PB11 925 minimizations per
+  analysis). `final` costs PB11 1.08×. Next: `final` against `step` on both
+  corpora, bounds and time; or `step` with minimization only every k steps.
 - **Decision pending:** whether `step` becomes the default, with or without
   `--learn-lsq`. It costs the same per iteration under both.
 
