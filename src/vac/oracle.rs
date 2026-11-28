@@ -131,6 +131,9 @@ pub struct Oracle {
     /// The oracle log's view of the previous call: each row's bounds in the
     /// restricted problem (NaN: left out). Filled only while logging.
     logged_bounds: Vec<(f64, f64)>,
+    /// The least-squares objective at the start of the call's first batch
+    /// and at the end of its last. Filled only while logging.
+    logged_objective: Option<(f64, f64)>,
 }
 
 /// Fractional bits kept when the ray is rounded to integer weights.
@@ -209,6 +212,7 @@ impl Oracle {
         self.calls += 1;
         stats.calls += 1;
         let (start, passes_before) = (ticks.elapsed(), stats.lsq_passes);
+        self.logged_objective = None;
         self.restrict(site, ticks, stats);
         let found = self.solve_restricted(opts, site, dir, ticks, stats);
         if crate::oracle_log::enabled() {
@@ -277,6 +281,7 @@ impl Oracle {
             rows: self.rows.len(),
             entries: self.lp.index.len(),
             rows_changed,
+            objective: self.logged_objective.unwrap_or((f64::NAN, f64::NAN)),
             fingerprint: h.finish(),
             passes: u32::try_from(passes).unwrap_or(u32::MAX),
             direction: found,
@@ -551,6 +556,10 @@ impl Oracle {
             self.lsq.prepare(&input);
             charge_span!(ticks, setup, "oracle_lsq_setup", items = size);
         }
+        let logging = crate::oracle_log::enabled();
+        if logging && self.logged_objective.is_none() {
+            self.logged_objective = Some((self.lsq.objective(), f64::NAN));
+        }
         let done = {
             crate::trace_scope!("oracle_lsq_passes");
             let done = self.lsq.run(input.lp, passes);
@@ -563,6 +572,9 @@ impl Oracle {
             );
             done
         };
+        if logging && let Some(o) = self.logged_objective.as_mut() {
+            o.1 = self.lsq.objective();
+        }
         let feasible = {
             crate::trace_scope!("oracle_lsq_finish");
             let feasible = self.lsq.finish(&input, &mut self.ray);

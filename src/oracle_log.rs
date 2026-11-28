@@ -6,7 +6,8 @@
 //! ladder (stalls tried so far; 0 at a level's fixpoint), the rung within it
 //! (0 at a fixpoint), θ, the bound, the columns θ fixes, the free columns,
 //! rows and entries of the restricted problem, the rows whose bounds in it
-//! differ from the previous call's (entering or leaving included), a
+//! differ from the previous call's (entering or leaving included), the
+//! least-squares objective at the call's start and end, a
 //! fingerprint of that problem
 //! (equal fingerprints within a ladder: the same problem), least-squares
 //! passes run, whether a direction came back, and the call's ticks. Lines
@@ -27,7 +28,7 @@ pub fn set_output(path: &Path) -> std::io::Result<()> {
     let mut f = BufWriter::new(File::create(path)?);
     writeln!(
         f,
-        "# ticks\tladder\trung\ttheta\tbound\tfixed_by_theta\tfree\trows\tentries\trows_changed\tfingerprint\tpasses\tdirection\tcall_ticks"
+        "# ticks\tladder\trung\ttheta\tbound\tfixed_by_theta\tfree\trows\tentries\trows_changed\tobjective_start\tobjective_end\tfingerprint\tpasses\tdirection\tcall_ticks"
     )?;
     OUT.with(|o| *o.borrow_mut() = Some(f));
     Ok(())
@@ -55,6 +56,9 @@ pub struct OracleCall {
     pub rows: usize,
     pub entries: usize,
     pub rows_changed: usize,
+    /// The least-squares objective at the call's start and end (NaN for
+    /// HiGHS, or a call that ran no pass).
+    pub objective: (f64, f64),
     pub fingerprint: u64,
     pub passes: u32,
     pub direction: bool,
@@ -69,7 +73,7 @@ pub fn record(c: &OracleCall) {
         let Some(f) = o.as_mut() else { return };
         let _ = writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:016x}\t{}\t{}\t{}",
             c.ticks,
             c.ladder,
             c.rung,
@@ -80,6 +84,8 @@ pub fn record(c: &OracleCall) {
             c.rows,
             c.entries,
             c.rows_changed,
+            c.objective.0,
+            c.objective.1,
             c.fingerprint,
             c.passes,
             u8::from(c.direction),

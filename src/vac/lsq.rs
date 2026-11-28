@@ -174,6 +174,12 @@ impl LeastSquares {
         }
     }
 
+    /// The objective at the current point, `‖W (lower + s − A x)‖²`.
+    /// O(rows); read by the oracle log only.
+    pub fn objective(&self) -> f64 {
+        self.res.iter().map(|r| r * r).sum()
+    }
+
     /// Run at most `passes` passes from the prepared point, stopping early
     /// once the residual vanishes. Returns the passes run.
     pub fn run(&mut self, lp: &FeasibilityLp, passes: u64) -> u64 {
