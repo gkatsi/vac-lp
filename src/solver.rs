@@ -773,6 +773,8 @@ pub struct Solver {
     queue_vary_on_stall: bool,
     /// See [`PropagationOptions::test_columns`].
     test_columns: u32,
+    /// [`set_iteration_budget`](Self::set_iteration_budget).
+    iteration_budget: Option<u64>,
     /// See [`PropagationOptions::slack_literals`].
     slack_literals: bool,
     /// See [`PropagationOptions::persistent_chain_blocks`].
@@ -970,6 +972,7 @@ impl Solver {
             queue_adaptive: false,
             queue_vary_on_stall: true,
             test_columns: 0,
+            iteration_budget: None,
             slack_literals: false,
             persistent_chain_blocks: false,
             oracle: OracleOptions::default(),
@@ -1097,6 +1100,7 @@ impl Solver {
             queue_adaptive: false,
             queue_vary_on_stall: true,
             test_columns: 0,
+            iteration_budget: None,
             slack_literals: false,
             persistent_chain_blocks: false,
             oracle: OracleOptions::default(),
@@ -1886,6 +1890,7 @@ impl Solver {
                     tolerance: self.tolerance,
                     restart: self.restart,
                     perturb: self.perturb,
+                    iteration_budget: self.iteration_budget,
                 },
                 oracle: self.oracle,
                 foic: self.foic,
@@ -2759,6 +2764,14 @@ impl Solver {
     /// a trace replays to the same ids under the same settings.
     pub fn set_test_columns(&mut self, n: u32) {
         self.test_columns = n;
+    }
+
+    /// End each solve before the first pass after `n` VAC iterations, as the
+    /// tick budget does (`ScheduleOptions::iteration_budget`); `None` sets no
+    /// limit. Tooling: for comparing configurations at an equal iteration
+    /// count. Not recorded in an API trace.
+    pub fn set_iteration_budget(&mut self, n: Option<u64>) {
+        self.iteration_budget = n;
     }
 
     /// In cutting-planes analysis during a solve, replace a reason's term on

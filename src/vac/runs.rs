@@ -136,6 +136,8 @@ pub(super) struct RunControl {
     /// The tick count at which the restarts end regardless.
     cap: Option<u64>,
     first_run_ticks: u64,
+    /// See [`ScheduleOptions::iteration_budget`].
+    iteration_budget: Option<u64>,
 }
 
 /// The ticks the solver has spent, less the oracle's: restarts are budgeted
@@ -167,7 +169,15 @@ impl RunControl {
             abandon_at: None,
             cap: None,
             first_run_ticks: 0,
+            iteration_budget: schedule.iteration_budget,
         }
+    }
+
+    /// Whether the solve has run the VAC iterations
+    /// [`ScheduleOptions::iteration_budget`] allows.
+    pub(super) fn iterations_exhausted(&self, stats: &VacStats) -> bool {
+        self.iteration_budget
+            .is_some_and(|n| stats.conflict_analyses >= n)
     }
 
     /// Whether the schedule is rerun after a run that converged.

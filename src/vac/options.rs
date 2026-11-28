@@ -100,6 +100,13 @@ pub struct ScheduleOptions {
     pub restart: Option<RestartOptions>,
     /// `None` ends the solve where the restarts end it.
     pub perturb: Option<PerturbOptions>,
+    /// End the solve, as the tick budget does, before the first pass after
+    /// this many VAC iterations (conflict analyses); `None` sets no limit.
+    /// For comparing configurations at an equal iteration count.
+    ///
+    /// *Tooling*: `--iteration-budget N`. It stops the solve, so it moves the
+    /// bound as a tick budget does; it adds no reasoning.
+    pub iteration_budget: Option<u64>,
 }
 
 impl Default for ScheduleOptions {
@@ -110,6 +117,7 @@ impl Default for ScheduleOptions {
             tolerance: DEFAULT_TOLERANCE,
             restart: DEFAULT_RESTART,
             perturb: None,
+            iteration_budget: None,
         }
     }
 }

@@ -78,6 +78,7 @@
 //!   --no-foic-skip-costless  Ablation: F∅IC also solves rows whose columns all have
 //!                          zero reduced cost (by default skipped: they cannot gain)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
+//!   --iteration-budget <n> Tooling: stop, as the tick budget does, after n VAC iterations
 //!   --test-columns <n>     Test: add up to n slack-threshold columns during the run (cut modes)
 //!   --no-verify-dual       Disable dual verification (default)
 //!   --output-format <fmt>  text (default) or json
@@ -705,6 +706,7 @@ fn main() {
     let mut theta_buckets = true;
     let mut fold_min: Option<usize> = None;
     let mut test_columns: u32 = 0;
+    let mut iteration_budget: Option<u64> = None;
     let mut slack_literals = false;
     let mut persistent_chain_blocks = false;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
@@ -821,6 +823,16 @@ fn main() {
             }
             "--verify-dual" => {
                 verify_dual_each_iteration = true;
+            }
+            "--iteration-budget" => {
+                i += 1;
+                match args.get(i).map(|a| a.parse::<u64>()) {
+                    Some(Ok(n)) => iteration_budget = Some(n),
+                    _ => {
+                        eprintln!("error: --iteration-budget requires a count");
+                        process::exit(1);
+                    }
+                }
             }
             "--test-columns" => {
                 i += 1;
@@ -1573,6 +1585,9 @@ fn main() {
             );
             eprintln!("  --no-verify-dual      Disable dual verification (default)");
             eprintln!(
+                "  --iteration-budget <n> Tooling: stop, as the tick budget does, after n VAC iterations"
+            );
+            eprintln!(
                 "  --test-columns <n>    Test: add up to n slack-threshold columns during the run (cut modes)"
             );
             eprintln!("  --output-format <fmt> text (default) or json");
@@ -1834,6 +1849,7 @@ fn main() {
     solver.memprof_notes();
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_test_columns(test_columns);
+    solver.set_iteration_budget(iteration_budget);
     solver.set_slack_literals(slack_literals);
     solver.set_persistent_chain_blocks(persistent_chain_blocks);
     solver.set_pure_lp(pure_lp);

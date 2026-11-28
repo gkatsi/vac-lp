@@ -1271,7 +1271,7 @@ pub fn vac_with_stats(
                     stats.literal_family_blocks += 1;
                 }
                 stop_past_box!();
-                if ticks.budget_exceeded() {
+                if ticks.budget_exceeded() || runs.iterations_exhausted(stats) {
                     finish!(StopReason::BudgetExhausted);
                 }
                 if runs.ends_before_pass(step_entry_bound, ticks, stats, &mut order) {
