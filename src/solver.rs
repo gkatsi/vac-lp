@@ -1903,6 +1903,10 @@ impl Solver {
         self.last_ticks = ticks.elapsed();
         // Rows learned during the run are already in its dual state; log them
         // before anything reads the model's size.
+        // The solve's matrix holds the model's rows and those it added.
+        if let Some(matrix) = self.learned.matrix.take() {
+            self.matrix = matrix;
+        }
         let pending = std::mem::take(&mut self.learned.pending);
         let columns = std::mem::take(&mut self.learned.columns);
         self.restart_learned = pending.iter().any(|p| p.placement == Placement::Restart);
@@ -2563,6 +2567,12 @@ impl Solver {
     /// after it) before the rows that mention it.
     fn log_learned(&mut self, pending: Vec<PendingRow>, columns: &[(usize, VarId)]) {
         let first = self.learned_entries.len();
+        // The matrix's rows before the first the solve added.
+        let mut rows_seen = self.matrix.num_constraints()
+            - pending
+                .iter()
+                .filter(|p| matches!(p.placement, Placement::Row(_)))
+                .count();
         for PendingRow {
             row,
             derivation,
@@ -2579,16 +2589,22 @@ impl Solver {
                     self.box_rows.push_row(&[], 0, false);
                     None
                 }
-                Placement::Restart | Placement::Row(_) => {
-                    let row = row.expect("a row of the model has terms");
-                    let id = ConstraintId(self.matrix.num_constraints() as u32);
-                    match placement {
-                        Placement::Row(c) => debug_assert_eq!(c, id, "rows join in order"),
-                        _ => self.rc.push_constraint(),
-                    }
+                Placement::Row(c) => {
+                    // Already in the matrix, from the solve's.
+                    debug_assert!(row.is_none(), "the matrix holds the row");
+                    debug_assert_eq!(c.0 as usize, rows_seen, "rows join in order");
+                    rows_seen += 1;
+                    self.public_to_internal_constraint.push(Some(c));
+                    self.public_box_row.push(NO_BOX_ROW);
+                    self.count_model_row(c);
+                    Some(c)
+                }
+                Placement::Restart => {
+                    let row = row.expect("a row added after the solve has terms");
+                    self.rc.push_constraint();
+                    let id = self.push_model_row(&row.terms, row.rhs, false);
                     self.public_to_internal_constraint.push(Some(id));
                     self.public_box_row.push(NO_BOX_ROW);
-                    self.push_model_row(&row.terms, row.rhs, false);
                     Some(id)
                 }
             };
@@ -3651,6 +3667,17 @@ impl Solver {
         }
         self.csc_dirty = true;
         id
+    }
+
+    /// Count row `c`, which a solve added to the matrix, in the column
+    /// degrees.
+    fn count_model_row(&mut self, c: ConstraintId) {
+        for (var, coefficient) in self.matrix.row(c) {
+            if coefficient != 0 {
+                self.var_degree[var.0 as usize] += 1;
+            }
+        }
+        self.csc_dirty = true;
     }
 
     /// Replace internal row `c` of the matrix (used by modify/decompose).

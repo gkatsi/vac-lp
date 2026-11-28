@@ -680,10 +680,20 @@ such failures, and check their proofs.
   solve's matrix row and its column index, `VariableIndex::append_row`
   leaving room per moved column). A row is held about five times, 12–16 B per
   term, plus vector growth headroom.
-- **Options:** log the pending rows from the solve's matrix rather than a
-  copy (16 B/term, contained); let the root cache read the solve's rows
-  where folding leaves them unchanged (the larger share; see "Model edits
-  that keep deductions valid"). Decide what a learned row may cost first.
+- **Done (2026-11-28):** the pending copy is gone; the solver adopts the
+  solve's matrix (`NOTEBOOK.md`, "The solver takes the solve's matrix"):
+  13.7 GB peak at 617 rows.
+- **Agreed direction (2026-11-28):** keep only the folded matrix, after
+  "Model edits that keep deductions valid". It removes the root cache's
+  folded copy (the largest share) and the solve's copy of the model; the
+  solve then appends in place, which needs a view of the model as the
+  propagator families were built for it (nested-row detection and the
+  equivalence classes iterate every row they are handed).
+- **Next:** measure how large the stored derivations get on 1UBI
+  (`learned_entries` keeps every one until the proof is written), then
+  decide whether derivations go to the tracer and the proof file as they
+  are found, which would also let the tracer hear of a row when it is
+  learned.
 
 ### Model edits that keep deductions valid
 - **Status:** agreed direction, 2026-11-25; not started.

@@ -930,8 +930,11 @@ pub enum Placement {
 
 /// A constraint a solve learned.
 pub struct PendingRow {
-    /// `None` for a step of a later row's derivation: the analysis holds it
-    /// with its slacks, never as a row over the variables.
+    /// The row, for one the solver adds after the solve
+    /// ([`Placement::Restart`]). `None` for a row already in the solve's
+    /// matrix ([`Placement::Row`]), which the solver reads there, and for a
+    /// step of a later row's derivation: the analysis holds it with its
+    /// slacks, never as a row over the variables.
     pub row: Option<LearnedRow>,
     pub derivation: Option<Derivation<CutRow>>,
     pub placement: Placement,
@@ -1022,6 +1025,10 @@ impl std::hash::Hasher for PrehashedHasher {
 #[derive(Default)]
 pub struct LearnedRows {
     pub pending: Vec<PendingRow>,
+    /// The solve's matrix, when it added rows to it: the model's rows, then
+    /// those of the entries placed [`Placement::Row`]. The solver takes it as
+    /// its own.
+    pub matrix: Option<ConstraintMatrix>,
     /// The fingerprints of the rows learned ([`fingerprint`]).
     seen: std::collections::HashSet<u128, std::hash::BuildHasherDefault<PrehashedHasher>>,
     /// Whether to record each row's derivation for the proof log.
@@ -1070,7 +1077,7 @@ impl LearnedRows {
             .then(|| Derivation::of_introduction(introduction));
         self.seen.insert(fingerprint(&row));
         self.pending.push(PendingRow {
-            row: Some(row),
+            row: None,
             derivation,
             placement: Placement::Row(c),
             defines,
@@ -1090,7 +1097,7 @@ impl LearnedRows {
     ) {
         self.seen.insert(fingerprint(&row));
         self.pending.push(PendingRow {
-            row: Some(row),
+            row: None,
             derivation: self.record.then_some(derivation),
             placement: Placement::Row(c),
             defines: Some(defines),
@@ -1146,15 +1153,13 @@ impl LearnedRows {
             let entry = &mut self.pending[start + at];
             entry.placement = Placement::Row(row);
             entry.defines = Some((var, slack_of));
-            self.seen.insert(fingerprint(
-                entry.row.as_ref().expect("a defining row is a row"),
-            ));
+            let row = entry.row.take().expect("a defining row is a row");
+            self.seen.insert(fingerprint(&row));
         }
         let last = self.pending.last_mut().expect("a chain has a resolvent");
         last.placement = Placement::Row(c);
-        self.seen.insert(fingerprint(
-            last.row.as_ref().expect("the last resolvent is a row"),
-        ));
+        let row = last.row.take().expect("the last resolvent is a row");
+        self.seen.insert(fingerprint(&row));
         self.register(start);
     }
 

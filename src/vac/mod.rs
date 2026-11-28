@@ -851,8 +851,9 @@ pub fn vac_with_stats(
     let mut ordering_at: Vec<ConstraintId> = Vec::new();
     let mut nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
-    // (§9.5); the first copies the matrix and its column index here. The
-    // propagator families keep the model they were built for, `problem`.
+    // (§9.5); the first copies the matrix and its column index here, and the
+    // solve hands the matrix back in `learned`. The propagator families keep
+    // the model they were built for, `problem`.
     let mut grown: Option<Grown> = None;
 
     // Pure-LP mode: ignore the upper bound, which disables every reduced-cost
@@ -940,6 +941,7 @@ pub fn vac_with_stats(
             if let Some(out) = out_crisp.as_deref_mut() {
                 export_closure(out, &crisp_set, rc_fixed);
             }
+            learned.matrix = grown.take().map(|g| g.matrix);
             return $reason;
         }};
     }
@@ -2782,6 +2784,7 @@ pub fn vac_with_stats(
     }
 
     groups.report(stats);
+    learned.matrix = grown.map(|g| g.matrix);
     StopReason::VACConsistent
 }
 
