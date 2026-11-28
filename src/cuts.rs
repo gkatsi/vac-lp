@@ -1401,9 +1401,14 @@ pub(crate) struct CutBuffers {
     /// priced apart from the rows read (`CUT_TRAIL_ALPHA`).
     walked: u64,
     /// Entries of the resolvent and of its slacks saturation has read in this
-    /// analysis, once per saturation for its two passes: priced apart from the
-    /// rows read (`CUT_SATURATE_ALPHA`).
+    /// analysis: priced apart from the rows read (`CUT_SATURATE_ALPHA`).
     saturated: u64,
+    /// The sum of the resolvent's negative literal coefficients, and a bound
+    /// on the largest magnitude among them, kept as coefficients change:
+    /// saturation reads the degree from the first and passes over the
+    /// literals only when the second exceeds it.
+    neg_sum: i128,
+    max_abs: i128,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -1552,6 +1557,8 @@ impl CutBuffers {
         self.in_dirty.clear();
         self.slacks.clear();
         self.rhs = 0;
+        self.neg_sum = 0;
+        self.max_abs = 0;
         self.derivation = None;
         self.explained.clear();
         self.saturation = Saturation::default();
@@ -2099,8 +2106,24 @@ impl CutBuffers {
             self.dirty.push(j);
         }
         let slot = &mut self.coeff[j.0 as usize];
-        *slot = bounded(slot.checked_add(c)?)?;
+        let before = *slot;
+        let after = bounded(before.checked_add(c)?)?;
+        *slot = after;
+        self.neg_sum += after.min(0) - before.min(0);
+        self.max_abs = self.max_abs.max(after.abs());
         Some(())
+    }
+
+    /// Recompute `neg_sum` and `max_abs` after the literal coefficients were
+    /// changed in bulk.
+    fn resync(&mut self) {
+        let (mut neg, mut max) = (0, 0);
+        for &j in &self.dirty {
+            let c = self.coeff[j.0 as usize];
+            neg += c.min(0);
+            max = max.max(c.abs());
+        }
+        (self.neg_sum, self.max_abs) = (neg, max);
     }
 
     fn add_slack(&mut self, e: ConstraintId, g: i128, bound: i128, bits: usize) -> Option<()> {
@@ -2149,11 +2172,8 @@ impl CutBuffers {
     /// whether anything changed, or `None` when the degree is not positive or
     /// a value overflows. A change is recorded in `self.saturation`.
     fn saturate(&mut self) -> Option<bool> {
-        self.saturated += (self.dirty.len() + self.slacks.len()) as u64;
-        let mut degree = self.rhs;
-        for &j in &self.dirty {
-            degree -= self.coeff[j.0 as usize].min(0);
-        }
+        self.saturated += self.slacks.len() as u64;
+        let mut degree = self.rhs - self.neg_sum;
         for t in &self.slacks {
             degree -= t.coeff.min(0) * t.bound;
         }
@@ -2162,16 +2182,25 @@ impl CutBuffers {
             return None;
         }
         let mut changed = false;
-        for &j in &self.dirty {
-            let slot = &mut self.coeff[j.0 as usize];
-            if *slot > degree {
-                *slot = degree;
-                changed = true;
-            } else if *slot < -degree {
-                self.rhs -= *slot + degree;
-                *slot = -degree;
-                changed = true;
+        // Capping at the degree leaves it unchanged: a literal capped from
+        // below moves as much onto the right-hand side as off the negative sum.
+        if self.max_abs > degree {
+            self.saturated += self.dirty.len() as u64;
+            let mut max = 0;
+            for &j in &self.dirty {
+                let slot = &mut self.coeff[j.0 as usize];
+                if *slot > degree {
+                    *slot = degree;
+                    changed = true;
+                } else if *slot < -degree {
+                    self.rhs -= *slot + degree;
+                    self.neg_sum -= *slot + degree;
+                    *slot = -degree;
+                    changed = true;
+                }
+                max = max.max(slot.abs());
             }
+            self.max_abs = max;
         }
         let mut slacks = Vec::new();
         for t in &mut self.slacks {
@@ -3893,6 +3922,7 @@ fn finish(buf: &mut CutBuffers, ctx: &CutContext<'_>, read: &mut u64) -> Option<
     for &j in &buf.dirty {
         buf.coeff[j.0 as usize] /= g;
     }
+    buf.resync();
     for t in &mut buf.slacks {
         t.coeff /= g;
     }
@@ -3937,6 +3967,7 @@ fn finish(buf: &mut CutBuffers, ctx: &CutContext<'_>, read: &mut u64) -> Option<
             for &j in &buf.dirty {
                 buf.coeff[j.0 as usize] /= g;
             }
+            buf.resync();
             buf.rhs = ceil_div(buf.rhs, g);
             row_divisor = g as i64;
         }
@@ -3955,6 +3986,7 @@ fn finish(buf: &mut CutBuffers, ctx: &CutContext<'_>, read: &mut u64) -> Option<
         for &j in &buf.dirty {
             buf.coeff[j.0 as usize] *= scale;
         }
+        buf.resync();
         buf.rhs *= scale;
         for &(e, g) in &slacks {
             let g = i128::from(g);
