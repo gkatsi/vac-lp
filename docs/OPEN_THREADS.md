@@ -668,9 +668,18 @@ such failures, and check their proofs.
 - **Since:** the known-row set keeps fingerprints, not copies: 15.8 GB
   peak, about 3.6 MB per row less (`NOTEBOOK.md`, "The set of rows learned
   keeps fingerprints").
-- **Next:** measure with `--features mem-profile` where the rest goes (the
-  matrix row and its column index, the pending chain and its derivation,
-  propagator state per row), then decide what a learned row may cost.
+- **Where (2026-11-28, `--features mem-profile`, 617 rows, peak heap
+  19.4 GiB):** retained per pass by `prepare_pass` 7.3 GiB (the root cache's
+  folded matrix and its column index, `fold_new_rows`), by
+  `integer_analysis` 5.2 GiB (the row returned and its copy in the chain,
+  which becomes the pending row), the rest of the pass about 6 GiB (the
+  solve's matrix row and its column index, `VariableIndex::append_row`
+  leaving room per moved column). A row is held about five times, 12–16 B per
+  term, plus vector growth headroom.
+- **Options:** log the pending rows from the solve's matrix rather than a
+  copy (16 B/term, contained); let the root cache read the solve's rows
+  where folding leaves them unchanged (the larger share; see "Model edits
+  that keep deductions valid"). Decide what a learned row may cost first.
 
 ### Model edits that keep deductions valid
 - **Status:** agreed direction, 2026-11-25; not started.
