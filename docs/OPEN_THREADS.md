@@ -689,11 +689,14 @@ such failures, and check their proofs.
   solve then appends in place, which needs a view of the model as the
   propagator families were built for it (nested-row detection and the
   equivalence classes iterate every row they are handed).
-- **Next:** measure how large the stored derivations get on 1UBI
-  (`learned_entries` keeps every one until the proof is written), then
-  decide whether derivations go to the tracer and the proof file as they
-  are found, which would also let the tracer hear of a row when it is
-  learned.
+- **Measured (2026-11-28):** stored derivations are about 1.1 MB per row
+  on 1UBI, against 3.3 MB for the row; streaming them is not worth it for
+  memory. `--prooflog` doubles the peak (5.3 → 11.4 GB at 165 rows) in
+  `emit_prooflog`, which copies every row into `BigInt` terms twice
+  (`NOTEBOOK.md`, "What proof logging costs on long learned rows").
+- **Next:** build a row's reduced form in the emitter only when a
+  reduction first reads it, and drop `cterms`; check the `.pbp` is
+  byte-identical.
 
 ### Model edits that keep deductions valid
 - **Status:** agreed direction, 2026-11-25; not started.
