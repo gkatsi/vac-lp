@@ -634,12 +634,14 @@ pub mod costs {
     /// half a tick).
     pub const CUT_SATURATE_ALPHA: u64 = 1;
     /// Minimizing the resolvent along clausal reasons (`--cut-minimize`):
-    /// α per entry read, of the reasons and of the failures kept. Refitted
-    /// after the merge below.
+    /// α per entry read, of the reasons and of the failures kept. Fitted on
+    /// the same instances under `--cut-minimize step`: 6.7 ns per entry
+    /// (0.88× the runs' 1.83 ns/tick average).
     pub const CUT_MINIMIZE_REASONS_ALPHA: u64 = 4;
     /// Minimizing the resolvent through its rows (`--cut-minimize step`): α
-    /// per entry read, of the rows and of the columns walked. Refitted after
-    /// the merge below.
+    /// per entry read, of the rows and of the columns walked. Fitted on the
+    /// same instances: 4.8 ns per entry, with a per-call intercept the
+    /// formula does not express (R² 0.37).
     pub const CUT_MINIMIZE_ROWS_ALPHA: u64 = 3;
     /// Adding a row learned inside conflict analysis to a column index during
     /// the run: α per entry written, the row's own and those of the columns
