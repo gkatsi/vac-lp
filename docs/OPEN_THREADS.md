@@ -143,11 +143,14 @@ Other queues, not repeated here:
   budget-limited losses, 2 are fewer iterations and 8 a lower trajectory at
   equal iterations (`--iteration-budget`). `NOTEBOOK.md`, "Minimization:
   prices, short runs and budget-limited losses, re-measured".
-- **Open, cost:** `step` minimizes after every resolution step, so where
-  analyses are long it costs 3–11× per iteration (CSGNaive, PB11, PB24-opm2,
-  causal insurance, a correlation-clustering; PB11 925 minimizations per
-  analysis). `final` costs PB11 1.08×. Next: `final` against `step` on both
-  corpora, bounds and time; or `step` with minimization only every k steps.
+- **Open, cost:** the tail found on 2026-11-27 remains after the memo
+  work: where analyses are long `step` costs 3–11× per iteration (CSGNaive,
+  PB11, PB24-opm2, causal insurance, a correlation-clustering; PB11 925
+  minimizations per analysis, 92 % of the run), because both passes start
+  each call from the whole resolvent. `final` is no remedy (it removes 0–1
+  literals). Next: start each call from the literals the resolution step
+  changed (and those whose kept failure it voided), or minimize every k
+  steps on long analyses.
 - **Decision pending:** whether `step` becomes the default, with or without
   `--learn-lsq`. It costs the same per iteration under both.
 
