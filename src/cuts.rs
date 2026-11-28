@@ -4567,12 +4567,16 @@ impl Minimizer {
     /// fails, or has nothing that can let it through. The search keeps the
     /// clausal reason it read then, so another reason the row could give now
     /// is not tried. Blockers lie earlier on the trail, so the chain ends.
+    /// With `mark`, a chain that stands is recorded as failed for the rest of
+    /// the call; without it, nothing is recorded, so a later check reads the
+    /// chain afresh (a literal found redundant since may let it through).
     fn still_fails(
         &mut self,
         var: VarId,
         ctx: &CutContext<'_>,
         buf: &CutBuffers,
         read: &mut u64,
+        mark: bool,
     ) -> bool {
         self.chain.clear();
         let mut v = var;
@@ -4595,7 +4599,7 @@ impl Minimizer {
             }
             v = b;
         };
-        if stands {
+        if stands && mark {
             for &v in &self.chain {
                 self.failed.insert(v.0 as usize);
             }
@@ -4618,7 +4622,10 @@ impl Minimizer {
         if self.redundant.contains(top.0 as usize) {
             return true;
         }
-        if self.still_fails(top, ctx, buf, read) {
+        // A literal of the resolvent whose failure stands is not marked: the
+        // check is the same whether or not a call reads it, so a pass may
+        // read only the literals whose failure can have lifted.
+        if self.still_fails(top, ctx, buf, read, false) {
             return false;
         }
         self.arena.clear();
@@ -4653,7 +4660,7 @@ impl Minimizer {
             let row = if trail_rank(ctx, k).is_none() {
                 self.hold(k, NO_BLOCKER);
                 None
-            } else if self.still_fails(k, ctx, buf, read) {
+            } else if self.still_fails(k, ctx, buf, read, true) {
                 None
             } else {
                 let row = self.clausal_reason(k, ctx, buf, read);
