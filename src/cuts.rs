@@ -1453,6 +1453,13 @@ pub(crate) struct CutBuffers {
     /// literals only when the second exceeds it.
     neg_sum: i128,
     max_abs: i128,
+    /// Where each variable is fixed ([`placed`]) and its implicit zero's first
+    /// cause ([`implicit_cause`]), as this analysis first read them: both
+    /// read only the trail, which an analysis does not change, and on table
+    /// models each search a tuple's causes. Valid when their stamp is
+    /// `placements_stamp`.
+    placements: Vec<std::cell::Cell<PlacedMemo>>,
+    placements_stamp: u32,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -1603,6 +1610,14 @@ impl CutBuffers {
         self.rhs = 0;
         self.neg_sum = 0;
         self.max_abs = 0;
+        if self.placements.len() < num_vars {
+            self.placements.resize(num_vars, Default::default());
+        }
+        self.placements_stamp = self.placements_stamp.wrapping_add(1);
+        if self.placements_stamp == 0 {
+            self.placements.fill(Default::default());
+            self.placements_stamp = 1;
+        }
         self.derivation = None;
         self.explained.clear();
         self.saturation = Saturation::default();
@@ -1727,14 +1742,70 @@ impl CutBuffers {
     /// that falsifies it. The walk resolves the later of the two where it
     /// passes it, the trail entry as any other and the zero at its cause
     /// ([`Self::file_implicit`]).
+    /// [`placed`], read once per analysis on models with implicit zeros.
+    fn placed(&self, ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
+        // Without implicit zeros the lookup is cheaper than the memo.
+        let Some(slot) = self
+            .placements
+            .get(j.0 as usize)
+            .filter(|_| ctx.implicit.is_some())
+        else {
+            return placed(ctx, j);
+        };
+        let mut m = slot.get();
+        if m.stamp != self.placements_stamp {
+            m = PlacedMemo {
+                stamp: self.placements_stamp,
+                ..PlacedMemo::default()
+            };
+        }
+        if m.bits & PlacedMemo::PLACED == 0 {
+            let p = placed(ctx, j);
+            m.bits |= PlacedMemo::PLACED;
+            if let Some((pos, v)) = p {
+                m.bits |= PlacedMemo::SOME | if v { PlacedMemo::TRUE } else { 0 };
+                m.pos = PlacedMemo::pack(pos);
+            }
+            slot.set(m);
+        }
+        (m.bits & PlacedMemo::SOME != 0)
+            .then(|| (PlacedMemo::unpack(m.pos), m.bits & PlacedMemo::TRUE != 0))
+    }
+
+    /// Where the first cause of `j`'s implicit zero is ([`implicit_cause`]),
+    /// read once per analysis.
+    fn implicit_at(&self, ctx: &CutContext<'_>, j: VarId) -> Option<Option<usize>> {
+        let Some(slot) = self.placements.get(j.0 as usize) else {
+            return implicit_cause(ctx, j).map(|(at, ..)| at);
+        };
+        let mut m = slot.get();
+        if m.stamp != self.placements_stamp {
+            m = PlacedMemo {
+                stamp: self.placements_stamp,
+                ..PlacedMemo::default()
+            };
+        }
+        if m.bits & PlacedMemo::CAUSE == 0 {
+            let at = implicit_cause(ctx, j).map(|(at, ..)| at);
+            m.bits |= PlacedMemo::CAUSE;
+            if let Some(at) = at {
+                m.bits |= PlacedMemo::CAUSE_SOME;
+                m.cause = PlacedMemo::pack(at);
+            }
+            slot.set(m);
+        }
+        (m.bits & PlacedMemo::CAUSE_SOME != 0).then(|| PlacedMemo::unpack(m.cause))
+    }
+
     fn known(&self, ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
-        let (pos, v) = placed(ctx, j)?;
+        let (pos, v) = self.placed(ctx, j)?;
         let on_trail = pos.is_none_or(|pos| pos < self.cursor) || self.kept.contains(j.0 as usize);
         if !v || pos.is_none() || ctx.implicit.is_none() {
             return on_trail.then_some(v);
         }
-        let zero =
-            implicit_cause(ctx, j).is_some_and(|(at, ..)| at.is_none_or(|at| at < self.cursor));
+        let zero = self
+            .implicit_at(ctx, j)
+            .is_some_and(|at| at.is_none_or(|at| at < self.cursor));
         match (on_trail, zero) {
             (true, true) => Some(self.coeff[j.0 as usize] < 0),
             (true, false) => Some(true),
@@ -2163,6 +2234,17 @@ impl CutBuffers {
         CUT_ALPHA * read + CUT_TRAIL_ALPHA * self.walked + CUT_SATURATE_ALPHA * self.saturated
     }
 
+    /// The degree, the right-hand side once every negative coefficient is
+    /// read as its complement's (`U − s` for a slack): from `neg_sum`, and a
+    /// pass over the slack terms.
+    fn degree(&self) -> i128 {
+        let mut degree = self.rhs - self.neg_sum;
+        for t in &self.slacks {
+            degree -= t.coeff.min(0) * t.bound;
+        }
+        degree
+    }
+
     /// Recompute `neg_sum` and `max_abs` after the literal coefficients were
     /// changed in bulk.
     fn resync(&mut self) {
@@ -2222,11 +2304,7 @@ impl CutBuffers {
     /// a value overflows. A change is recorded in `self.saturation`.
     fn saturate(&mut self) -> Option<bool> {
         self.saturated += self.slacks.len() as u64;
-        let mut degree = self.rhs - self.neg_sum;
-        for t in &self.slacks {
-            degree -= t.coeff.min(0) * t.bound;
-        }
-        let degree = bounded(degree)?;
+        let degree = bounded(self.degree())?;
         if degree <= 0 {
             return None;
         }
@@ -2496,6 +2574,38 @@ impl CutBuffers {
 
 fn value(ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
     placed(ctx, j).map(|(_, v)| v)
+}
+
+/// One variable's [`placed`] and [`implicit_cause`] position, as an analysis
+/// read them ([`CutBuffers::placed`]); trail positions packed in 32 bits,
+/// `u32::MAX` for none.
+#[derive(Clone, Copy, Default)]
+struct PlacedMemo {
+    stamp: u32,
+    pos: u32,
+    cause: u32,
+    bits: u8,
+}
+
+impl PlacedMemo {
+    const PLACED: u8 = 1;
+    const SOME: u8 = 2;
+    const TRUE: u8 = 4;
+    const CAUSE: u8 = 8;
+    const CAUSE_SOME: u8 = 16;
+
+    fn pack(pos: Option<usize>) -> u32 {
+        pos.map_or(u32::MAX, |p| {
+            u32::try_from(p)
+                .ok()
+                .filter(|&p| p != u32::MAX)
+                .expect("a trail position fits 32 bits")
+        })
+    }
+
+    fn unpack(pos: u32) -> Option<usize> {
+        (pos != u32::MAX).then_some(pos as usize)
+    }
 }
 
 /// Where `j` is fixed, and to what: its trail position, `None` below the
@@ -4151,13 +4261,7 @@ fn at_degree(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId, degree: i128) -> 
 /// The degree of the resolvent as [`CutBuffers::saturate`] reads it, when
 /// positive.
 fn resolvent_degree(buf: &CutBuffers) -> Option<i128> {
-    let mut degree = buf.rhs;
-    for &j in &buf.dirty {
-        degree -= buf.coeff[j.0 as usize].min(0);
-    }
-    for t in &buf.slacks {
-        degree -= t.coeff.min(0) * t.bound;
-    }
+    let degree = buf.degree();
     (degree > 0).then_some(degree)
 }
 

@@ -137,10 +137,11 @@ Other queues, not repeated here:
   often as they fall; ≥ 2 s runs take 0.91–0.94× the time except plain PB
   (1.05); short runs cost 10–27 %; per iteration 1.18–1.26× under both
   learning schemes.
-- **Open, cost:** the row pass has a fixed cost of about 1.3–1.4 µs per call
-  that its per-entry charge does not express (R² 0.37); likely most of the
-  short-run overhead. Find what it is (setup, a clear, an allocation) and
-  remove or charge it.
+- **Open, cost:** the row pass's fitted per-call cost was the per-entry cost
+  of locating tuple indicators, now memoized (`NOTEBOOK.md`, "Implicit-zero
+  lookups read once per analysis"). Still open: 1UBI under `step` runs at
+  about twice `off`'s ns/tick (5.8 against 3.0), and the short-run overhead
+  (10–27 %) is not yet re-measured.
 - **Open, bound:** where `none` exhausts the budget, `step` loses bound more
   often than it gains (plain 2 up / 4 down MaxSAT, 1 / 4 PB; lsq 7 / 16,
   8 / 12). Not explained: fewer iterations within the budget, or weaker rows.
