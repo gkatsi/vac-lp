@@ -763,6 +763,16 @@ impl TickCounter {
                 .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
+    /// Whether the budget is spent once `pending` more ticks are charged:
+    /// for a phase that charges its work when it ends.
+    #[inline]
+    pub fn budget_exceeded_with(&self, pending: u64) -> bool {
+        self.elapsed.saturating_add(pending) >= self.budget
+            || self
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+    }
+
     pub fn elapsed(&self) -> u64 {
         self.elapsed
     }

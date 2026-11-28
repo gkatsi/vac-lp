@@ -2114,6 +2114,11 @@ impl CutBuffers {
         Some(())
     }
 
+    /// The ticks of this analysis not yet charged, `read` rows entries read.
+    fn pending_ticks(&self, read: u64) -> u64 {
+        CUT_ALPHA * read + CUT_TRAIL_ALPHA * self.walked + CUT_SATURATE_ALPHA * self.saturated
+    }
+
     /// Recompute `neg_sum` and `max_abs` after the literal coefficients were
     /// changed in bulk.
     fn resync(&mut self) {
@@ -5064,6 +5069,13 @@ fn resolve(
             chain.push((None, Some(derivation)));
         }
         resolved += 1;
+        // The work so far is charged when the analysis ends: counted here, so
+        // that one long analysis cannot run past the solve's budget. A row
+        // learned past it would go unused, the solve ending before its pass.
+        if ticks.budget_exceeded_with(buf.pending_ticks(*read)) {
+            crate::debug_eprintln!("[CUT] tick budget spent after {resolved} resolutions");
+            return None;
+        }
     }
     buf.cursor = usize::MAX;
     if resolved > 0 && ctx.minimize == ClauseMinimization::Final {

@@ -669,15 +669,6 @@ such failures, and check their proofs.
   matrix row and its column index, the pending chain and its derivation,
   propagator state per row), then decide what a learned row may cost.
 
-### Integer analysis overruns the tick budget
-- **What:** BA_RDC4 (`--cut-mode always --cut-minimize step`) stops at
-  3.7·10⁹ ticks against a 10⁹ budget: 5 524 analyses of about 670k ticks
-  each (`NOTEBOOK.md`, "Ticks of integer conflict analysis: minimization
-  priced apart", after merging main). The budget is not tested between them,
-  or not where analysis is charged.
-- **Next:** find where the loop tests the budget against where analysis
-  charges, and test it after each analysis.
-
 ### Model edits that keep deductions valid
 - **Status:** agreed direction, 2026-11-25; not started.
 - **What:** `decompose_slack` turns `Σ a x ≥ b` into `Σ a x − Σ o_k = b`
