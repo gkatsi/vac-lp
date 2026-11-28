@@ -975,12 +975,55 @@ pub(crate) struct NewLiteral {
     pub(crate) chain_at: usize,
 }
 
+/// A 128-bit fingerprint of a row, its terms in order and its right-hand
+/// side, from two independent 64-bit hashes: the set of rows learned keeps
+/// these in place of copies of the rows, which on long rows cost megabytes
+/// each. Two distinct rows share one with probability about 2^-128; the
+/// second would then be taken as known and not learned, which loses a row
+/// but proves nothing wrong.
+fn fingerprint(row: &LearnedRow) -> u128 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xff51_afd7_ed55_8ccd;
+    // The finalizer of splitmix64.
+    fn mix(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let (mut a, mut b) = (row.rhs as u64, mix(row.rhs as u64 ^ K2));
+    for &(j, c) in &row.terms {
+        let v = u64::from(j.0);
+        let c = c as u64;
+        a = (a.rotate_left(5) ^ v).wrapping_mul(K1);
+        a = (a.rotate_left(5) ^ c).wrapping_mul(K1);
+        b = mix(b ^ v.wrapping_mul(K2) ^ c.rotate_left(32));
+    }
+    (u128::from(mix(a ^ row.terms.len() as u64)) << 64) | u128::from(b)
+}
+
+/// A hasher for keys that are already hashes: it keeps their low bits.
+#[derive(Default)]
+struct PrehashedHasher(u64);
+
+impl std::hash::Hasher for PrehashedHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("only fingerprints are hashed")
+    }
+    fn write_u128(&mut self, i: u128) {
+        self.0 = i as u64;
+    }
+}
+
 /// The constraints a solve learned, which the solver logs once it returns, and
 /// every row learned before, so that the same row is not learned twice.
 #[derive(Default)]
 pub struct LearnedRows {
     pub pending: Vec<PendingRow>,
-    seen: std::collections::HashSet<LearnedRow>,
+    /// The fingerprints of the rows learned ([`fingerprint`]).
+    seen: std::collections::HashSet<u128, std::hash::BuildHasherDefault<PrehashedHasher>>,
     /// Whether to record each row's derivation for the proof log.
     pub record: bool,
     /// The position in the solver's log of the first pending constraint.
@@ -1025,7 +1068,7 @@ impl LearnedRows {
         let derivation = self
             .record
             .then(|| Derivation::of_introduction(introduction));
-        self.seen.insert(row.clone());
+        self.seen.insert(fingerprint(&row));
         self.pending.push(PendingRow {
             row: Some(row),
             derivation,
@@ -1045,7 +1088,7 @@ impl LearnedRows {
         c: ConstraintId,
         defines: (VarId, ConstraintId),
     ) {
-        self.seen.insert(row.clone());
+        self.seen.insert(fingerprint(&row));
         self.pending.push(PendingRow {
             row: Some(row),
             derivation: self.record.then_some(derivation),
@@ -1061,7 +1104,7 @@ impl LearnedRows {
 
     /// Whether `row` was learned before.
     pub fn is_known(&self, row: &LearnedRow) -> bool {
-        self.seen.contains(row)
+        self.seen.contains(&fingerprint(row))
     }
 
     /// Record `chain`, whose last entry is the row learned, for the solver to
@@ -1075,9 +1118,8 @@ impl LearnedRows {
         self.push_chain(chain);
         let row = self.pending.last().and_then(|p| p.row.clone());
         match row {
-            Some(row) if self.pending.len() > start && !self.seen.contains(&row) => {
+            Some(row) if self.pending.len() > start && self.seen.insert(fingerprint(&row)) => {
                 self.pending.last_mut().expect("just pushed").placement = Placement::Restart;
-                self.seen.insert(row);
                 self.register(start);
                 true
             }
@@ -1104,13 +1146,15 @@ impl LearnedRows {
             let entry = &mut self.pending[start + at];
             entry.placement = Placement::Row(row);
             entry.defines = Some((var, slack_of));
-            self.seen
-                .insert(entry.row.clone().expect("a defining row is a row"));
+            self.seen.insert(fingerprint(
+                entry.row.as_ref().expect("a defining row is a row"),
+            ));
         }
         let last = self.pending.last_mut().expect("a chain has a resolvent");
         last.placement = Placement::Row(c);
-        self.seen
-            .insert(last.row.clone().expect("the last resolvent is a row"));
+        self.seen.insert(fingerprint(
+            last.row.as_ref().expect("the last resolvent is a row"),
+        ));
         self.register(start);
     }
 

@@ -621,6 +621,8 @@ such failures, and check their proofs.
   predates the memory changes and passes or fails on timing. No check trips
   and no bound is wrong. `notebook/2026-11.md`, "Side finding" after the WCSP
   memory fixes.
+- **Also** seed 22, 22-193 (`--cut-mode always --slack-literals`, 2026-11-28):
+  0.5 s in the debug build, 71 s with the check after every run.
 - **Next:** either give that configuration a longer timeout, or find where
   the 30 s go (the check after every run, or learning as in the entry above)
   and decide that a run this long is sometimes acceptable.
@@ -663,8 +665,9 @@ such failures, and check their proofs.
   (9.3 GB for 256 before saturation got cheaper): about 14 MB per learned
   row, a 12 GB cap kills it (`NOTEBOOK.md`, "Saturation without a pass for
   the degree").
-- **Known part:** `LearnedRows::seen` keeps a full copy of every learned row
-  (about 4 MB each there); see `PERF_FINDINGS.md` §10.
+- **Since:** the known-row set keeps fingerprints, not copies: 15.8 GB
+  peak, about 3.6 MB per row less (`NOTEBOOK.md`, "The set of rows learned
+  keeps fingerprints").
 - **Next:** measure with `--features mem-profile` where the rest goes (the
   matrix row and its column index, the pending chain and its derivation,
   propagator state per row), then decide what a learned row may cost.

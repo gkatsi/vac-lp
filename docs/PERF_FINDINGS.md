@@ -322,28 +322,14 @@ needs the sweep again: `experiments/2026-10-knapsack-off/recheck/deploy.sh`
 with `../summary.txt`, weighing bounds gained against wall time as the
 default-flip decision did.
 
-## 10. Per learned row: the known-row test
+## 10. Per learned row: what is left
 
-Item 10 of the previous list (rebuilding the column index per learned row) is
-done (NOTEBOOK.md, "Implicit tuple literals in analysis; learned rows added
-incrementally"), and so is the slack-form relayout (NOTEBOOK.md, "Slack forms
-need no relayout"). What a learned row still costs, on CELAR scen06 under
-`--cut-mode always` (1dc1a763 plus part 2, 2026-11-13, `perf`, one core):
-`append_row` 2.3 %, and SipHash 1.6 % from `LearnedRows::is_known`. Option:
-hash learned rows with FxHash. The rest of that profile is analysis proper
-(`saturate` 23 %, the implicit-zero lookups `implicit_cause` 10 % and
-`TupleLinks::cause` 6 %). Re-profile before taking it up: the relayout's
-5.4 % on that profile is gone.
-
-On ProteinDesign 1UBI.13p.19aa (rows of about 265k literals, 2026-11-28,
-after saturation stopped rereading the resolvent) SipHash is 3.4 %: 1.5 % on
-`contains`, 1.6 % rehashing as the set grows, each hash reading every term.
-The set also holds a full copy of each row (about 4 MB each there; see
-OPEN_THREADS.md, "Memory per learned row"). Option: keep a 64-bit fast hash
-per row with the row's location (pending entry or matrix row), and compare
-terms only on a hash match. The rest of that profile: the table propagator
-(`remove_observed` 13 %, `set_tuple_bits` 6 %), `TupleLinks::cause` 7 %,
-`finish` 4 %, `implicit_cause` 3 %.
+The known-row set is done (NOTEBOOK.md, "The set of rows learned keeps
+fingerprints, not copies"). What a learned row still costs on CELAR scen06
+(2026-11-13): `append_row` 2.3 %. On ProteinDesign 1UBI.13p.19aa (rows of
+about 265k literals, 2026-11-28): the table propagator (`remove_observed`
+13 %, `set_tuple_bits` 6 %), the implicit-zero lookups (`TupleLinks::cause`
+7 %, `implicit_cause` 3 %), `finish` 4 %. Re-profile before taking it up.
 
 ## 11. The work before the first bound change
 
