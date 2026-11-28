@@ -190,6 +190,17 @@ apart made them measurable and they were 12.7 and 21.7 ns per entry. The hidden
 pass had left the marking constant under-priced 4× on its own account for as long
 as it existed (*The rate check's first findings*).
 
+**A blend can hide an unbilled phase entirely.** Clause minimization added its
+reads to integer conflict analysis's counter, priced at `CUT_ALPHA`, and the
+region read 1.86 ns/tick against a 2.2 average: priced, apparently. Charged
+apart, minimization was a little over-priced and the analysis outside it ran
+at up to 1475× its run's average, because saturation, two passes over the
+resolvent after every resolution step, charged nothing; minimization's
+plentiful ticks had been covering its time (*Ticks of integer conflict
+analysis*). **When work joins an existing counter, give it its own charge
+point first**, at the old constant, so the split changes no tick and shows
+what each side costs.
+
 **Two sites running identical code can want different constants.** The same call
 measures 5.51 ns reached by a sequential `0..nv` scan and 14.4 ns reached through
 a scattered dirty list (`VSEED_EVAL_ALPHA` against `VSEED_PATCH_ALPHA`), and

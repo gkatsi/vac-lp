@@ -617,8 +617,24 @@ pub mod costs {
     /// Uncalibrated.
     pub const EQUIV_FIXPOINT_SCAN_ALPHA: u64 = 2;
     /// Integer conflict analysis: α per entry of the conflicting row, of each
-    /// reason resolved, and of each surplus substituted back. Uncalibrated.
-    pub const CUT_ALPHA: u64 = 4;
+    /// reason resolved, and of each surplus substituted back. Fitted jointly
+    /// with saturation on 8 MaxSAT / PB instances under `--cut-mode always`
+    /// (10.5–12.1 ns per entry, runs averaging 1.9–2.2 ns/tick).
+    pub const CUT_ALPHA: u64 = 5;
+    /// Minimizing the resolvent along clausal reasons (`--cut-minimize`):
+    /// α per entry read, of the reasons and of the failures kept. Fitted on
+    /// the same instances under `--cut-minimize step`: 6.7 ns per entry.
+    pub const CUT_MINIMIZE_REASONS_ALPHA: u64 = 4;
+    /// Saturating the resolvent in integer conflict analysis, after each
+    /// resolution step: α per entry of the resolvent and of its slacks, for
+    /// the two passes together (1.0–1.2 ns per entry and pass; a price per
+    /// pass would be half a tick).
+    pub const CUT_SATURATE_ALPHA: u64 = 1;
+    /// Minimizing the resolvent through its rows (`--cut-minimize step`): α
+    /// per entry read, of the rows and of the columns walked. Fitted on the
+    /// same instances: 5.0 ns per entry, with a per-call intercept the
+    /// formula does not express (R² 0.34).
+    pub const CUT_MINIMIZE_ROWS_ALPHA: u64 = 3;
     /// Adding a row learned inside conflict analysis to a column index during
     /// the run: α per entry written, the row's own and those of the columns
     /// moved or compacted to make room. Uncalibrated.

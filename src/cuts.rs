@@ -62,7 +62,9 @@ use crate::slack_rows::{SlackForm, SlackFormRef};
 use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
-use crate::ticks::costs::CUT_ALPHA;
+use crate::ticks::costs::{
+    CUT_ALPHA, CUT_MINIMIZE_REASONS_ALPHA, CUT_MINIMIZE_ROWS_ALPHA, CUT_SATURATE_ALPHA,
+};
 use crate::trail::{Entry, NO_SLACK_BOUND, PropagationKind, Reason, Trail};
 
 /// Coefficients and right-hand sides beyond this abandon the analysis.
@@ -1394,6 +1396,10 @@ pub(crate) struct CutBuffers {
     /// `dirty` have been looked at.
     implicit: std::collections::BinaryHeap<(usize, u32, u32, u32)>,
     filed: usize,
+    /// Entries of the resolvent and of its slacks saturation has read in this
+    /// analysis, once per saturation for its two passes: priced apart from the
+    /// rows read (`CUT_SATURATE_ALPHA`).
+    saturated: u64,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -1560,6 +1566,7 @@ impl CutBuffers {
         self.kept_bounds.clear();
         self.implicit.clear();
         self.filed = 0;
+        self.saturated = 0;
         self.minimizer.begin_analysis();
     }
 
@@ -2137,6 +2144,7 @@ impl CutBuffers {
     /// whether anything changed, or `None` when the degree is not positive or
     /// a value overflows. A change is recorded in `self.saturation`.
     fn saturate(&mut self) -> Option<bool> {
+        self.saturated += (self.dirty.len() + self.slacks.len()) as u64;
         let mut degree = self.rhs;
         for &j in &self.dirty {
             degree -= self.coeff[j.0 as usize].min(0);
@@ -3761,6 +3769,13 @@ pub(crate) fn learn_cut(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
+    let saturated = buf.saturated;
+    crate::charge_span!(
+        ticks,
+        CUT_SATURATE_ALPHA * saturated,
+        "cut_saturate",
+        items = saturated
+    );
     result
 }
 
@@ -4003,6 +4018,13 @@ pub(crate) fn analyze_integer(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
+    let saturated = buf.saturated;
+    crate::charge_span!(
+        ticks,
+        CUT_SATURATE_ALPHA * saturated,
+        "cut_saturate",
+        items = saturated
+    );
     result
 }
 
@@ -4456,20 +4478,39 @@ fn minimize(
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     steps: &mut Vec<DerivationStep<CutRow>>,
-    read: &mut u64,
+    ticks: &mut TickCounter,
 ) -> Option<bool> {
     let Some(degree) = resolvent_degree(buf) else {
         return Some(false);
     };
     let mut m = std::mem::take(&mut buf.minimizer);
     m.degree = degree;
-    let along_reasons = minimize_with(&mut m, ctx, buf, steps, read);
+    let along_reasons = {
+        crate::trace_scope!("cut_minimize_reasons");
+        let mut read = 0;
+        let r = minimize_with(&mut m, ctx, buf, steps, &mut read);
+        crate::charge_span!(
+            ticks,
+            CUT_MINIMIZE_REASONS_ALPHA * read,
+            "cut_minimize_reasons",
+            items = read
+        );
+        r
+    };
     let along_rows = along_reasons.and_then(|r| {
         if ctx.minimize == ClauseMinimization::StepReasons {
             return Some(r);
         }
-        let s = remove_through_rows(&mut m, ctx, buf, steps, read)?;
-        Some(r | s)
+        crate::trace_scope!("cut_minimize_rows");
+        let mut read = 0;
+        let s = remove_through_rows(&mut m, ctx, buf, steps, &mut read);
+        crate::charge_span!(
+            ticks,
+            CUT_MINIMIZE_ROWS_ALPHA * read,
+            "cut_minimize_rows",
+            items = read
+        );
+        Some(r | s?)
     });
     buf.minimizer = m;
     along_rows
@@ -4950,7 +4991,7 @@ fn resolve(
         steps.extend(implicit);
         steps.extend(resolved_here.into_iter().flatten());
         if ctx.minimize.each_step() {
-            minimize(ctx, buf, &mut steps, read)?;
+            minimize(ctx, buf, &mut steps, ticks)?;
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
@@ -4984,7 +5025,7 @@ fn resolve(
     buf.cursor = usize::MAX;
     if resolved > 0 && ctx.minimize == ClauseMinimization::Final {
         let mut steps = Vec::new();
-        if minimize(ctx, buf, &mut steps, read)? {
+        if minimize(ctx, buf, &mut steps, ticks)? {
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
