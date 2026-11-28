@@ -578,20 +578,24 @@ Other queues, not repeated here:
 
 ## Engineering
 
-### Two API-fuzzer findings (2026-11-28)
-- **Status:** found 2026-11-28 in a 20-minute campaign (seed 20261128,
-  202k runs, 6.9 M proofs, none rejected); both reproduce at b5f65f7c, before
-  the emitter change that campaign tested. Not investigated.
-- **What:** `InvalidLpDual`: the pure-LP dual the harness rebuilds from the
-  exported duals misses the reported bound (seed 20261456, about 600 variants
-  of a few seeds; on rational it reproduces as `CertificateNotCollected`;
-  the rational campaign, seed 20261129, found it too, seed 20273223).
-  `BoundDecreased`: a repeated solve reports a lower bound (seed 20303530).
-- **Evidence:** traces in the experiments repository,
-  `2026-11-28-proof-i64/fuzz-findings/`; replay with
-  `vac-api-fuzz --replay TRACE`.
-- **Next:** minimize each, decide whether it is a solver bug or the
-  harness's reconstruction, and keep a fixture.
+### Two API-fuzzer findings from rounding the bound down (2026-11-28)
+- **Status:** found 2026-11-28 in 20-minute campaigns (no proof rejected).
+  Bisected to e856b5f3 ("Round the bound down when an exact update of it
+  does not fit", 2026-11-24); both traces pass at its parent. Not fixed.
+- **What:** both are that commit's rounding, by less than 2^-48:
+  - `InvalidLpDual`: the harness rebuilds the dual's exact value and
+    requires it to equal the reported bound; the bound was rounded down, so
+    the dual exceeds it (3 − 2.3·10⁻¹³ by 127·2⁻⁶²; seeds 20261456 and
+    20273223, about 700 variants).
+  - `BoundDecreased`: a repeated solve rounds δ_∅ down again, below the
+    previous solve's bound (8.33… by 21·2⁻⁵⁸, seed 20303530). This breaks
+    "δ_∅ increases monotonically" across solves.
+- **Evidence:** traces and `bisect.txt` in the experiments repository,
+  `2026-11-28-proof-i64/`; replay with `vac-api-fuzz --replay TRACE`.
+- **Next:** in the harness, accept a dual above the bound when the run
+  reports a rounding (by the tracked loss under `--verify-dual`). For the
+  decrease, decide whether a solve may start below the bound it inherited,
+  or whether `bound_plus` should keep the inherited bound as a floor.
 
 ### The API fuzzer's tables are narrow
 
