@@ -154,6 +154,13 @@ Other queues, not repeated here:
   iterations `step` costs 2.0×. The ladder has no effective bound (oracle
   budget 100× the solver). The step-vs-none corpus comparisons predate the
   incremental passes and are due again before the default decision.
+- **Open, cost (least-squares ladder, 2026-11-28):** failed stall ladders
+  are 37 % of all ticks on PB25 + MSE24 and 14 % on evalgm under
+  `--learn-lsq`, and they end the run without raising the bound. Rules to
+  evaluate on all corpora (bounds and time): skip rungs identical to the
+  previous or changing under 10⁻⁴ of the problem; a cap on ladder length
+  (evalgm never succeeds below rung 22 of 42). `NOTEBOOK.md`, "The
+  least-squares stall ladder, rung by rung".
 - **Decision pending:** whether `step` becomes the default, with or without
   `--learn-lsq`. It costs the same per iteration under both.
 
