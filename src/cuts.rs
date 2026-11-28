@@ -62,7 +62,7 @@ use crate::slack_rows::{SlackForm, SlackFormRef};
 use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
-use crate::ticks::costs::CUT_ALPHA;
+use crate::ticks::costs::{CUT_ALPHA, CUT_SATURATE_ALPHA, CUT_TRAIL_ALPHA};
 use crate::trail::{Entry, NO_SLACK_BOUND, PropagationKind, Reason, Trail};
 
 /// Coefficients and right-hand sides beyond this abandon the analysis.
@@ -1383,6 +1383,13 @@ pub(crate) struct CutBuffers {
     /// `dirty` have been looked at.
     implicit: std::collections::BinaryHeap<(usize, u32, u32, u32)>,
     filed: usize,
+    /// Trail entries the walk has passed in this analysis, resolved or kept:
+    /// priced apart from the rows read (`CUT_TRAIL_ALPHA`).
+    walked: u64,
+    /// Entries of the resolvent and of its slacks saturation has read in this
+    /// analysis, once per saturation for its two passes: priced apart from the
+    /// rows read (`CUT_SATURATE_ALPHA`).
+    saturated: u64,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -1549,6 +1556,8 @@ impl CutBuffers {
         self.kept_bounds.clear();
         self.implicit.clear();
         self.filed = 0;
+        self.walked = 0;
+        self.saturated = 0;
     }
 
     /// File the implicit zeros among the variables the resolvent gained
@@ -2125,6 +2134,7 @@ impl CutBuffers {
     /// whether anything changed, or `None` when the degree is not positive or
     /// a value overflows. A change is recorded in `self.saturation`.
     fn saturate(&mut self) -> Option<bool> {
+        self.saturated += (self.dirty.len() + self.slacks.len()) as u64;
         let mut degree = self.rhs;
         for &j in &self.dirty {
             degree -= self.coeff[j.0 as usize].min(0);
@@ -3749,6 +3759,15 @@ pub(crate) fn learn_cut(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
+    let walked = buf.walked;
+    crate::charge_span!(ticks, CUT_TRAIL_ALPHA * walked, "cut_trail", items = walked);
+    let saturated = buf.saturated;
+    crate::charge_span!(
+        ticks,
+        CUT_SATURATE_ALPHA * saturated,
+        "cut_saturate",
+        items = saturated
+    );
     result
 }
 
@@ -3779,6 +3798,7 @@ fn derive(
     let from = ctx.walk_from.min(ctx.trail.len());
     let positions = (from..ctx.trail.len()).rev().map(Some);
     for at in positions.chain(std::iter::once(None)) {
+        buf.walked += 1;
         buf.cursor = at.map_or(from, |pos| pos + 1);
         buf.file_implicit(ctx, read);
         buf.resolve_implicit_at(at.unwrap_or(from), at.is_none(), ctx, &mut steps, read)?;
@@ -3991,6 +4011,15 @@ pub(crate) fn analyze_integer(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
+    let walked = buf.walked;
+    crate::charge_span!(ticks, CUT_TRAIL_ALPHA * walked, "cut_trail", items = walked);
+    let saturated = buf.saturated;
+    crate::charge_span!(
+        ticks,
+        CUT_SATURATE_ALPHA * saturated,
+        "cut_saturate",
+        items = saturated
+    );
     result
 }
 
@@ -4582,6 +4611,7 @@ fn resolve(
     let from = ctx.walk_from.min(ctx.trail.len());
     let positions = (from..ctx.trail.len()).rev().map(Some);
     for at in positions.chain(std::iter::once(None)) {
+        buf.walked += 1;
         buf.cursor = at.map_or(from, |pos| pos + 1);
         // The implicit zeros the entry caused follow it: resolved first.
         buf.file_implicit(ctx, read);
