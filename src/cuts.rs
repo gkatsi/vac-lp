@@ -1357,6 +1357,16 @@ pub(crate) struct CutBuffers {
     coeff: Vec<i128>,
     dirty: Vec<VarId>,
     in_dirty: StampSet<u32>,
+    /// The position of each variable of `dirty` in it.
+    dirty_at: Vec<u32>,
+    /// While each resolution step is minimized (`track`), the variables
+    /// whose coefficient changed, or which the walk kept, since each pass of
+    /// minimization last read them ([`CHANGED_REASONS`], [`CHANGED_ROWS`]).
+    /// Nothing else changes what a pass reads of a literal of the
+    /// resolvent, except the degree, which each pass compares itself.
+    changed: [Vec<VarId>; 2],
+    in_changed: [StampSet<u32>; 2],
+    track: bool,
     slacks: Vec<SlackTerm>,
     rhs: i128,
     /// One reason in normal form: its literals (variable, negated,
@@ -1600,12 +1610,21 @@ impl CutBuffers {
         if self.coeff.len() < num_vars {
             self.coeff.resize(num_vars, 0);
             self.in_dirty.resize(num_vars);
+            self.dirty_at.resize(num_vars, 0);
+            for c in &mut self.in_changed {
+                c.resize(num_vars);
+            }
         }
         for &j in &self.dirty {
             self.coeff[j.0 as usize] = 0;
         }
         self.dirty.clear();
         self.in_dirty.clear();
+        for c in 0..2 {
+            self.changed[c].clear();
+            self.in_changed[c].clear();
+        }
+        self.track = false;
         self.slacks.clear();
         self.rhs = 0;
         self.neg_sum = 0;
@@ -2033,6 +2052,10 @@ impl CutBuffers {
         if self.coeff.len() < n {
             self.coeff.resize(n, 0);
             self.in_dirty.resize(n);
+            self.dirty_at.resize(n, 0);
+            for c in &mut self.in_changed {
+                c.resize(n);
+            }
         }
         if self.kept.len() < n {
             self.kept.resize(n);
@@ -2153,6 +2176,7 @@ impl CutBuffers {
 
     fn add(&mut self, j: VarId, c: i128) -> Option<()> {
         if self.in_dirty.insert(j.0 as usize) {
+            self.dirty_at[j.0 as usize] = self.dirty.len() as u32;
             self.dirty.push(j);
         }
         let slot = &mut self.coeff[j.0 as usize];
@@ -2161,7 +2185,19 @@ impl CutBuffers {
         *slot = after;
         self.neg_sum += after.min(0) - before.min(0);
         self.max_abs = self.max_abs.max(after.abs());
+        if self.track {
+            self.note_changed(j);
+        }
         Some(())
+    }
+
+    /// Record that what minimization reads of `j` may have changed.
+    fn note_changed(&mut self, j: VarId) {
+        for c in 0..2 {
+            if self.in_changed[c].insert(j.0 as usize) {
+                self.changed[c].push(j);
+            }
+        }
     }
 
     /// The ticks of this analysis not yet charged, `read` rows entries read.
@@ -2492,6 +2528,9 @@ impl CutBuffers {
                 let c = self.coeff[j.0 as usize];
                 if (v && c < 0) || (!v && c > 0) {
                     self.kept.insert(j.0 as usize);
+                    if self.track {
+                        self.note_changed(j);
+                    }
                 }
             }
             Entry::Bound(b) => {
@@ -4019,6 +4058,7 @@ fn derive(
 ) -> Option<LearnedRow> {
     buf.reset(ctx.crisp.len(), first);
     buf.record = ctx.record;
+    buf.track = ctx.minimize.each_step();
     if buf.seed(conflict_c, kind, ctx, None, read)? {
         return None;
     }
@@ -4385,6 +4425,14 @@ struct Frame {
 /// A failure nothing can lift ([`Minimizer::blocker`]).
 const NO_BLOCKER: u32 = u32::MAX;
 
+/// The end of a list of [`Minimizer::edges`].
+const NO_EDGE: u32 = u32::MAX;
+
+/// The change lists of [`CutBuffers::changed`]: the pass along reasons, and
+/// the pass through rows.
+const CHANGED_REASONS: usize = 0;
+const CHANGED_ROWS: usize = 1;
+
 /// Reusable state of clause minimization.
 #[derive(Default)]
 pub(crate) struct Minimizer {
@@ -4398,6 +4446,30 @@ pub(crate) struct Minimizer {
     /// ([`Minimizer::still_fails`]).
     held: StampSet<u32>,
     blocker: Vec<u32>,
+    /// For each blocker in `blocked`, the first of the literals it stopped,
+    /// as a list in `edges` (`(literal, next)`): a literal whose blocker has
+    /// changed since is skipped as the list is read. Kept for the analysis.
+    first_blocked: Vec<u32>,
+    blocked: StampSet<u32>,
+    edges: Vec<(u32, u32)>,
+    /// Whether the next call of each pass is the analysis's first, which
+    /// reads every literal of the resolvent; and the degree each pass last
+    /// read the resolvent at.
+    fresh: bool,
+    fresh_rows: bool,
+    last_degree: i128,
+    last_degree_rows: i128,
+    /// The literals of the resolvent a call of the pass along reasons reads,
+    /// by their position in it; the variables whose failures it has looked
+    /// past; the literals found redundant since the call last looked.
+    work: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>>,
+    in_work: StampSet<u32>,
+    visited: StampSet<u32>,
+    climb: Vec<VarId>,
+    settled: Vec<VarId>,
+    /// The sum of the column degrees of the literals whose `status` is at
+    /// the degree ([`remove_through_rows`]).
+    at_weight: u64,
     /// The literals [`Minimizer::still_fails`] passed through.
     chain: Vec<VarId>,
     /// Variables queued for removal.
@@ -4460,6 +4532,11 @@ pub(crate) struct Minimizer {
 impl Minimizer {
     /// Forget what the row pass read, for a new analysis.
     fn begin_analysis(&mut self) {
+        self.blocked.clear();
+        self.edges.clear();
+        self.fresh = true;
+        self.fresh_rows = true;
+        self.at_weight = 0;
         self.weighed.clear();
         self.sides_read.clear();
         self.recheck.clear();
@@ -4481,6 +4558,10 @@ impl Minimizer {
         if self.held.len() < num_vars {
             self.held.resize(num_vars);
             self.blocker.resize(num_vars, NO_BLOCKER);
+            self.first_blocked.resize(num_vars, NO_EDGE);
+            self.blocked.resize(num_vars);
+            self.in_work.resize(num_vars);
+            self.visited.resize(num_vars);
         }
         if self.reason_rows.len() < num_vars {
             self.reason_rows.resize(num_vars, None);
@@ -4491,6 +4572,10 @@ impl Minimizer {
         self.queued.clear();
         self.sets.clear();
         self.heap.clear();
+        self.work.clear();
+        self.in_work.clear();
+        self.visited.clear();
+        self.settled.clear();
     }
 
     /// Record that the literal of the frame on top of the stack is redundant.
@@ -4500,6 +4585,7 @@ impl Minimizer {
         let len = self.sets.len() as u32 - start;
         self.reason_of[frame.var.0 as usize] = (start, len, row.0, row.1);
         self.redundant.insert(frame.var.0 as usize);
+        self.settled.push(frame.var);
         self.arena.truncate(frame.start);
     }
 
@@ -4560,6 +4646,51 @@ impl Minimizer {
     fn hold(&mut self, var: VarId, blocker: u32) {
         self.held.insert(var.0 as usize);
         self.blocker[var.0 as usize] = blocker;
+        if blocker != NO_BLOCKER {
+            let b = blocker as usize;
+            let next = if self.blocked.insert(b) {
+                NO_EDGE
+            } else {
+                self.first_blocked[b]
+            };
+            self.first_blocked[b] = self.edges.len() as u32;
+            self.edges.push((var.0, next));
+        }
+    }
+
+    /// Queue the literal of the resolvent on `j` for this call.
+    fn enqueue(&mut self, j: VarId, buf: &CutBuffers) {
+        if self.in_work.insert(j.0 as usize) {
+            self.work
+                .push(std::cmp::Reverse((buf.dirty_at[j.0 as usize], j.0)));
+        }
+    }
+
+    /// `t` is at the degree or redundant: queue every literal of the
+    /// resolvent whose kept failure passes through it, after position
+    /// `after` in the resolvent when given (the call has read those before).
+    fn climb_from(&mut self, t: VarId, after: Option<u32>, buf: &CutBuffers, read: &mut u64) {
+        self.climb.clear();
+        self.climb.push(t);
+        while let Some(x) = self.climb.pop() {
+            if !self.blocked.contains(x.0 as usize) {
+                continue;
+            }
+            let mut e = self.first_blocked[x.0 as usize];
+            while e != NO_EDGE {
+                let (v, next) = self.edges[e as usize];
+                e = next;
+                *read += 1;
+                let vi = v as usize;
+                if !self.held.contains(vi) || self.blocker[vi] != x.0 || !self.visited.insert(vi) {
+                    continue;
+                }
+                if buf.in_dirty.contains(vi) && after.is_none_or(|p| buf.dirty_at[vi] > p) {
+                    self.enqueue(VarId(v), buf);
+                }
+                self.climb.push(VarId(v));
+            }
+        }
     }
 
     /// Whether an earlier failure of `var` in this analysis still stands: the
@@ -4780,6 +4911,14 @@ impl Minimizer {
         if !at(before) && !at(now) {
             return;
         }
+        if at(before) != at(now) {
+            let w = ctx.var_index.degree(k);
+            if at(now) {
+                self.at_weight += w;
+            } else {
+                self.at_weight -= w;
+            }
+        }
         *read += ctx.var_index.degree(k);
         for (e, a) in ctx.var_index.constraints_of_with_coeff(k) {
             for side in [1i128, -1] {
@@ -4871,10 +5010,24 @@ fn remove_through_rows(
     }
     m.candidates.clear();
     m.at_degree.clear();
-    let (mut through_changed, mut through_degree) = (0u64, 0u64);
-    *read += buf.dirty.len() as u64;
-    for i in 0..buf.dirty.len() {
-        let k = buf.dirty[i];
+    let mut through_changed = 0u64;
+    // A literal's status changes only with its coefficient, its value as
+    // the analysis knows it, or the degree: after the analysis's first pass
+    // and at an unchanged degree, the literals logged as changed are all
+    // the pass need read, in the resolvent's order.
+    let mut changed = std::mem::take(&mut buf.changed[CHANGED_ROWS]);
+    buf.in_changed[CHANGED_ROWS].clear();
+    let last = std::mem::replace(&mut m.last_degree_rows, degree);
+    let every = std::mem::take(&mut m.fresh_rows) || degree != last;
+    if every {
+        changed.clear();
+        changed.extend_from_slice(&buf.dirty);
+    } else {
+        changed.retain(|&k| buf.in_dirty.contains(k.0 as usize));
+        changed.sort_unstable_by_key(|&k| buf.dirty_at[k.0 as usize]);
+    }
+    *read += changed.len() as u64;
+    for &k in &changed {
         // A column this analysis created is in no row of the index yet.
         if ctx.is_new(k) {
             continue;
@@ -4888,17 +5041,30 @@ fn remove_through_rows(
             m.candidates.push(k);
             through_changed += 2 * ctx.var_index.degree(k);
         }
-        if now == STATUS_POSITIVE_AT_DEGREE || now == STATUS_NEGATIVE_AT_DEGREE {
+        if every && (now == STATUS_POSITIVE_AT_DEGREE || now == STATUS_NEGATIVE_AT_DEGREE) {
             m.at_degree.push(k);
-            through_degree += ctx.var_index.degree(k);
         }
     }
+    changed.clear();
+    buf.changed[CHANGED_ROWS] = changed;
     m.recheck.clear();
     // A row that can remove has weight, so it holds a false literal of the
     // resolvent at its degree with the resolvent's sign: the rows through
     // those literals, on that side, are also all the rows that can. The
     // pass takes the shorter list of columns.
-    let changed = through_changed < through_degree;
+    let changed = through_changed < m.at_weight;
+    if !changed && !every {
+        *read += buf.dirty.len() as u64;
+        for i in 0..buf.dirty.len() {
+            let k = buf.dirty[i];
+            if !ctx.is_new(k) && m.statused.contains(k.0 as usize) {
+                let s = m.status[k.0 as usize];
+                if s == STATUS_POSITIVE_AT_DEGREE || s == STATUS_NEGATIVE_AT_DEGREE {
+                    m.at_degree.push(k);
+                }
+            }
+        }
+    }
     if !changed {
         std::mem::swap(&mut m.candidates, &mut m.at_degree);
     }
@@ -5078,23 +5244,97 @@ fn minimize_with(
     read: &mut u64,
 ) -> Option<bool> {
     m.reset(buf.coeff.len());
-    let mut literals = 0usize;
-    *read += buf.dirty.len() as u64;
-    for i in 0..buf.dirty.len() {
-        let j = buf.dirty[i];
-        if !false_in_resolvent(ctx, buf, j) {
-            continue;
+    let degree = m.degree;
+    let last = std::mem::replace(&mut m.last_degree, degree);
+    let mut changed = std::mem::take(&mut buf.changed[CHANGED_REASONS]);
+    buf.in_changed[CHANGED_REASONS].clear();
+    let mut literals = None;
+    if std::mem::take(&mut m.fresh) {
+        // The first call reads every literal.
+        let mut count = 0usize;
+        *read += buf.dirty.len() as u64;
+        for i in 0..buf.dirty.len() {
+            let j = buf.dirty[i];
+            if !false_in_resolvent(ctx, buf, j) {
+                continue;
+            }
+            count += 1;
+            let Some(rank) = trail_rank(ctx, j) else {
+                continue;
+            };
+            if m.is_redundant(j, ctx, buf, read) && m.queued.insert(j.0 as usize) {
+                m.heap.push((rank, j));
+            }
         }
-        literals += 1;
-        let Some(rank) = trail_rank(ctx, j) else {
-            continue;
+        literals = Some(count);
+    } else {
+        // A literal reads as the call before left it unless it changed, or
+        // its kept failure passes through a literal now at the degree, or
+        // through one this call finds redundant: those are read, in the
+        // resolvent's order, which is all a call reading every literal would
+        // see differently (its kept failure is not marked).
+        let triggered = |t: VarId, m: &mut Minimizer, read: &mut u64| {
+            if buf.in_dirty.contains(t.0 as usize) {
+                m.enqueue(t, buf);
+            }
+            if at_degree(ctx, buf, t, degree) {
+                m.climb_from(t, None, buf, read);
+            }
         };
-        if m.is_redundant(j, ctx, buf, read) && m.queued.insert(j.0 as usize) {
-            m.heap.push((rank, j));
+        *read += changed.len() as u64;
+        for &t in &changed {
+            triggered(t, m, read);
+        }
+        if degree < last {
+            // Literals the lower degree puts at it.
+            *read += buf.dirty.len() as u64;
+            for i in 0..buf.dirty.len() {
+                let j = buf.dirty[i];
+                let c = buf.coeff[j.0 as usize].abs();
+                if c >= degree && c < last && false_in_resolvent(ctx, buf, j) {
+                    triggered(j, m, read);
+                }
+            }
+        }
+        while let Some(std::cmp::Reverse((at, v))) = m.work.pop() {
+            let j = VarId(v);
+            *read += 1;
+            if false_in_resolvent(ctx, buf, j)
+                && let Some(rank) = trail_rank(ctx, j)
+                && m.is_redundant(j, ctx, buf, read)
+                && m.queued.insert(j.0 as usize)
+            {
+                m.heap.push((rank, j));
+            }
+            while let Some(x) = m.settled.pop() {
+                if buf.in_dirty.contains(x.0 as usize) && buf.dirty_at[x.0 as usize] > at {
+                    m.enqueue(x, buf);
+                }
+                m.climb_from(x, Some(at), buf, read);
+            }
         }
     }
+    changed.clear();
+    buf.changed[CHANGED_REASONS] = changed;
     let removed = m.heap.len();
-    if removed == 0 || removed == literals {
+    if removed == 0 {
+        return Some(false);
+    }
+    let literals = literals.unwrap_or_else(|| {
+        *read += buf.dirty.len() as u64;
+        buf.dirty
+            .iter()
+            .filter(|&&j| false_in_resolvent(ctx, buf, j))
+            .count()
+    });
+    if removed == literals {
+        // Nothing is removed: the next call reads these literals again, as
+        // one reading every literal would.
+        while let Some((_, l)) = m.heap.pop() {
+            if buf.in_changed[CHANGED_REASONS].insert(l.0 as usize) {
+                buf.changed[CHANGED_REASONS].push(l);
+            }
+        }
         return Some(false);
     }
     m.removed += removed as u64;
@@ -5146,6 +5386,7 @@ fn resolve(
 ) -> Option<LearnedRow> {
     buf.reset(ctx.crisp.len(), first);
     buf.record = ctx.record;
+    buf.track = ctx.minimize.each_step();
     let explain_seed = buf.seed(conflict_c, kind, ctx, Some(groups), read)?;
     // A propagator's conflict: its named row alone need not be violated, and
     // the propagator adds the rest of the violated combination. Those rows
