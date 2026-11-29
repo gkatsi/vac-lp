@@ -1341,6 +1341,8 @@ fn main() {
             }
             "--oracle-lsq-unscaled" => oracle.lsq_row_scale = false,
             "--oracle-lsq-cold" => oracle.lsq_warm = false,
+            "--oracle-skip-identical" => oracle.skip_identical = true,
+            "--oracle-ladder-resume" => oracle.ladder_resume = true,
             "--oracle-min-theta" => {
                 i += 1;
                 match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
@@ -1672,6 +1674,14 @@ fn main() {
             eprintln!("                        each try that is not a certificate (default 100)");
             eprintln!("  --oracle-lsq-unscaled  Least squares: no 1/|a_i| row weights (ablation)");
             eprintln!("  --oracle-lsq-cold     Least squares: start each call afresh (ablation)");
+            eprintln!(
+                "  --oracle-skip-identical  Experimental: skip a stall-ladder rung whose problem is"
+            );
+            eprintln!("                        the last call's");
+            eprintln!(
+                "  --oracle-ladder-resume  Experimental: start a stall ladder at twice the threshold"
+            );
+            eprintln!("                        where the last one found a direction");
             eprintln!("  --oracle-min-theta <q>  Only at theta >= q (default 2^-10)");
             eprintln!("  --oracle-max-calls <n>  At most n LPs per solve (default 1000)");
             eprintln!(
@@ -2313,7 +2323,7 @@ fn main() {
                 let o = &stats.oracle;
                 if o.calls > 0 || o.stall_ladders > 0 {
                     println!(
-                        "Oracle: calls={} directions={} no_direction={} steps={} ticks={} ({:.1}% of the run) stall_ladders={} rungs={} lsq_passes={}",
+                        "Oracle: calls={} directions={} no_direction={} steps={} ticks={} ({:.1}% of the run) stall_ladders={} rungs={} lsq_passes={} identical_skips={}",
                         o.calls,
                         o.directions,
                         o.no_direction,
@@ -2322,7 +2332,8 @@ fn main() {
                         100.0 * o.ticks as f64 / solver.ticks_elapsed().max(1) as f64,
                         o.stall_ladders,
                         o.stall_rungs,
-                        o.lsq_passes
+                        o.lsq_passes,
+                        o.identical_skips
                     );
                 }
                 if stats.literal_family_blocks > 0 {
@@ -2668,7 +2679,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         {
             let o = &ctx.stats.oracle;
             format!(
-                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{},\"lsq_passes\":{},\"lsq_work\":{},\"lsq_retries\":{},\"stall_ladders\":{},\"stall_rungs\":{},\"stall_steps\":{}}}",
+                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{},\"lsq_passes\":{},\"lsq_work\":{},\"lsq_retries\":{},\"identical_skips\":{},\"stall_ladders\":{},\"stall_rungs\":{},\"stall_steps\":{}}}",
                 o.calls,
                 o.feasible,
                 o.infeasible,
@@ -2692,6 +2703,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
                 o.lsq_passes,
                 o.lsq_work,
                 o.lsq_retries,
+                o.identical_skips,
                 o.stall_ladders,
                 o.stall_rungs,
                 o.stall_steps

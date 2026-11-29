@@ -400,7 +400,8 @@ impl FoicOptions {
 /// `--oracle-at-stall`, `--oracle-no-fixpoints`, `--oracle-lsq-passes`,
 /// `--oracle-lsq-max-passes`, and `--learn-lsq` (learning with the
 /// least-squares direction at stalls). *Experimental*: `--oracle-certificate`.
-/// *Ablation*: `--oracle-lsq-unscaled`, `--oracle-lsq-cold`.
+/// *Ablation*: `--oracle-lsq-unscaled`, `--oracle-lsq-cold`. *Experimental*:
+/// `--oracle-skip-identical`, `--oracle-ladder-resume`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
 /// so with the oracle on, ticks stay deterministic but are not a realistic
@@ -443,6 +444,16 @@ pub struct OracleOptions {
     /// Least-squares backend: start each call from the previous call's
     /// values (off: *Ablation*, every call starts at ½ and slack 0).
     pub lsq_warm: bool,
+    /// Stall ladder: skip a rung whose restricted problem is identical to the
+    /// one the last call in this ladder solved (same fixed columns, same row
+    /// bounds). *Experimental*.
+    pub skip_identical: bool,
+    /// Stall ladder: after a ladder found a direction at threshold t, start
+    /// the next one at 2t (or lower, at the largest reduced cost) rather than
+    /// at the largest reduced cost. The restricted LP only shrinks as the
+    /// threshold falls, so a direction above 2t is not lost: a lower rung
+    /// finds one, with a smaller threshold. *Experimental*.
+    pub ladder_resume: bool,
 }
 
 /// What solves the oracle's restricted LP.
@@ -486,6 +497,8 @@ impl Default for OracleOptions {
             lsq_max_passes: 100,
             lsq_row_scale: true,
             lsq_warm: true,
+            skip_identical: false,
+            ladder_resume: false,
         }
     }
 }

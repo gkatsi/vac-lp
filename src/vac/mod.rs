@@ -2564,7 +2564,7 @@ pub fn vac_with_stats(
         if oracle.stall_due(&oracle_opts) {
             crate::trace_scope!("oracle_stall");
             stats.oracle.stall_ladders += 1;
-            let mut eps = initial_theta(nv, rc, &crisp_set);
+            let mut eps = oracle.ladder_top(&oracle_opts, initial_theta(nv, rc, &crisp_set));
             let mut stepped = false;
             let mut rung_index = 0u32;
             while eps > azero() && oracle.applies(&oracle_opts, eps, ticks) {
@@ -2704,6 +2704,7 @@ pub fn vac_with_stats(
                     None => break,
                 }
             }
+            oracle.ladder_done(stepped.then_some(eps));
             if !stepped && ticks.budget_exceeded() {
                 finish!(StopReason::BudgetExhausted);
             }

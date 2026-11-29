@@ -720,6 +720,11 @@ pub mod costs {
     /// 0.42–1.17× the trace's average at α = 2 and 1.06–2.69× at α = 1, so
     /// 2. About 0.1% of the oracle's time.
     pub const LSQ_FINISH_ALPHA: u64 = 2;
+    /// The oracle's comparison of a restricted problem with the last call's
+    /// (`OracleOptions::skip_identical`): α per model column and row
+    /// (`oracle_compare`). Not calibrated: one read of each, priced at the
+    /// least of the oracle's per-item constants.
+    pub const ORACLE_COMPARE_ALPHA: u64 = 1;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

@@ -76,6 +76,9 @@ pub struct OracleStats {
     /// Least-squares backend: calls continued because the residual was not
     /// yet a certificate.
     pub lsq_retries: u64,
+    /// Ladder rungs skipped as identical to the last call's problem
+    /// (`OracleOptions::skip_identical`).
+    pub identical_skips: u64,
     /// Stalls at which the threshold ladder was tried, the thresholds tried
     /// in all, and the stalls at which it gave a step.
     pub stall_ladders: u64,
@@ -99,7 +102,7 @@ impl OracleStats {
 }
 
 /// What a column is in the restricted LP.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Col {
     Free(i32),
     Fixed(bool),
@@ -134,6 +137,24 @@ pub struct Oracle {
     /// The least-squares objective at the start of the call's first batch
     /// and at the end of its last. Filled only while logging.
     logged_objective: Option<(f64, f64)>,
+    /// The restricted problem the last call in the current ladder solved
+    /// (`OracleOptions::skip_identical`).
+    previous: Previous,
+    /// The threshold at which the last ladder found a direction
+    /// (`OracleOptions::ladder_resume`); `None` after a ladder that found none.
+    last_success: Option<ActiveScalar>,
+}
+
+/// A restricted problem, as [`Oracle::identical`] compares it.
+#[derive(Default)]
+struct Previous {
+    /// The ladder (`Oracle::stalls`) of the call; 0: none recorded.
+    ladder: u32,
+    cols: Vec<Col>,
+    /// Each model row's bounds; NaN: left out.
+    bounds: Vec<(f64, f64)>,
+    /// The current problem's bounds, in the same form; scratch.
+    scratch: Vec<(f64, f64)>,
 }
 
 /// Fractional bits kept when the ray is rounded to integer weights.
@@ -180,6 +201,63 @@ impl Oracle {
         true
     }
 
+    /// The threshold to start a stall ladder at, given the largest reduced
+    /// cost `top` (`OracleOptions::ladder_resume`).
+    pub fn ladder_top(&self, opts: &OracleOptions, top: ActiveScalar) -> ActiveScalar {
+        match self.last_success.and_then(|t| t.checked_mul_int(2)) {
+            Some(t) if opts.ladder_resume && t < top => t,
+            _ => top,
+        }
+    }
+
+    /// Record how a stall ladder ended: the threshold of its direction, if any.
+    pub fn ladder_done(&mut self, success: Option<ActiveScalar>) {
+        self.last_success = success;
+    }
+
+    /// Whether the restricted problem just built is identical to the one the
+    /// last call in this ladder solved (`OracleOptions::skip_identical`).
+    /// Otherwise it becomes the one to compare with.
+    fn identical(
+        &mut self,
+        site: &OracleSite<'_>,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) -> bool {
+        use crate::charge_span;
+        use crate::ticks::costs::ORACLE_COMPARE_ALPHA;
+        let pr = &mut self.previous;
+        if site.rung == 0 {
+            pr.ladder = 0;
+            return false;
+        }
+        crate::trace_scope!("oracle_compare");
+        let nc = site.matrix.num_constraints();
+        pr.scratch.clear();
+        pr.scratch.resize(nc, (f64::NAN, f64::NAN));
+        for (i, c) in self.rows.iter().enumerate() {
+            pr.scratch[c.0 as usize] = (self.lp.row_lower[i], self.lp.row_upper[i]);
+        }
+        let same = |a: &(f64, f64), b: &(f64, f64)| {
+            a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits()
+        };
+        let identical = pr.ladder == self.stalls
+            && pr.cols == self.cols
+            && pr.bounds.len() == nc
+            && pr.scratch.iter().zip(&pr.bounds).all(|(a, b)| same(a, b));
+        let items = (self.cols.len() + nc) as u64;
+        let cost = ORACLE_COMPARE_ALPHA * items;
+        charge_span!(ticks, cost, "oracle_compare", items = items);
+        self.spent += cost;
+        stats.ticks += cost;
+        if !identical {
+            pr.ladder = self.stalls;
+            pr.cols.clone_from(&self.cols);
+            std::mem::swap(&mut pr.bounds, &mut pr.scratch);
+        }
+        identical
+    }
+
     /// Count `t` ticks of work done for the oracle outside [`Self::direction`]
     /// (the allowances at a stall's threshold) as the oracle's own, so that
     /// they do not raise its allowance.
@@ -214,6 +292,13 @@ impl Oracle {
         let (start, passes_before) = (ticks.elapsed(), stats.lsq_passes);
         self.logged_objective = None;
         self.restrict(site, ticks, stats);
+        if opts.skip_identical && self.identical(site, ticks, stats) {
+            stats.identical_skips += 1;
+            if crate::oracle_log::enabled() {
+                self.log_call(site, false, start, 0, ticks);
+            }
+            return false;
+        }
         let found = self.solve_restricted(opts, site, dir, ticks, stats);
         if crate::oracle_log::enabled() {
             self.log_call(site, found, start, stats.lsq_passes - passes_before, ticks);
