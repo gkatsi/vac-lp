@@ -401,7 +401,8 @@ impl FoicOptions {
 /// `--oracle-lsq-max-passes`, and `--learn-lsq` (learning with the
 /// least-squares direction at stalls). *Experimental*: `--oracle-certificate`.
 /// *Ablation*: `--oracle-lsq-unscaled`, `--oracle-lsq-cold`. *Experimental*:
-/// `--oracle-skip-identical`, `--oracle-ladder-resume`.
+/// `--oracle-skip-identical`, `--oracle-ladder-resume`, `--oracle-lsq-stop`,
+/// `--oracle-lsq-extend`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
 /// so with the oracle on, ticks stay deterministic but are not a realistic
@@ -454,6 +455,18 @@ pub struct OracleOptions {
     /// threshold falls, so a direction above 2t is not lost: a lower rung
     /// finds one, with a smaller threshold. *Experimental*.
     pub ladder_resume: bool,
+    /// Least-squares backend: at pass p of a call, stop it with no direction
+    /// when q (the lower bound on the distance from the rows' lower sides to
+    /// the image of the box over the upper bound, `LsqSample::q`) is below
+    /// tau: the call is heading for a feasible point. `(p, tau)`; `None`: off.
+    /// *Experimental*.
+    pub lsq_stop: Option<(u32, Rational)>,
+    /// Least-squares backend: when a call ends without a direction but with
+    /// q above tau and higher than at the call's middle (on the way to a
+    /// certificate), run another `lsq_passes` passes at the same threshold,
+    /// up to k times, before the ladder halves it. `(tau, k)`; `None`: off.
+    /// *Experimental*.
+    pub lsq_extend: Option<(Rational, u32)>,
 }
 
 /// What solves the oracle's restricted LP.
@@ -499,6 +512,8 @@ impl Default for OracleOptions {
             lsq_warm: true,
             skip_identical: false,
             ladder_resume: false,
+            lsq_stop: None,
+            lsq_extend: None,
         }
     }
 }

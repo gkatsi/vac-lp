@@ -82,6 +82,11 @@ pub struct OracleStats {
     /// Ladder rungs skipped as identical to the last call's problem
     /// (`OracleOptions::skip_identical`).
     pub identical_skips: u64,
+    /// Least-squares calls stopped early because q fell below
+    /// `OracleOptions::lsq_stop`'s threshold, and batches added at the same
+    /// threshold by `OracleOptions::lsq_extend`.
+    pub lsq_stops: u64,
+    pub lsq_extensions: u64,
     /// Stalls at which the threshold ladder was tried, the thresholds tried
     /// in all, and the stalls at which it gave a step.
     pub stall_ladders: u64,
@@ -144,6 +149,9 @@ pub struct Oracle {
     /// the call ([`super::lsq::LeastSquares::sample`]). Filled only
     /// while logging.
     logged_samples: Vec<crate::oracle_log::LsqSample>,
+    /// q at the middle and the end of the last least-squares batch (NaN
+    /// unless `OracleOptions::lsq_extend`).
+    last_trend: (f64, f64),
     /// The restricted problem the last call in the current ladder solved
     /// (`OracleOptions::skip_identical`).
     previous: Previous,
@@ -414,6 +422,7 @@ impl Oracle {
                 let max = opts.lsq_max_passes.max(1);
                 let (mut passes, mut used, mut warm) =
                     (opts.lsq_passes.clamp(1, max), 0u32, opts.lsq_warm);
+                let mut extended = 0u32;
                 let found = loop {
                     match self.lsq_ray(opts, site, passes, warm, ticks, stats) {
                         None => return false,
@@ -424,7 +433,22 @@ impl Oracle {
                         break true;
                     }
                     if used >= max {
-                        break false;
+                        // On the way to a certificate: q above the threshold
+                        // and rising over the batch. Another batch at this
+                        // threshold rather than the next rung.
+                        let (q_mid, q_end) = self.last_trend;
+                        match opts.lsq_extend {
+                            Some((tau, k))
+                                if extended < k && q_end > tau.to_f64() && q_end > q_mid =>
+                            {
+                                extended += 1;
+                                stats.lsq_extensions += 1;
+                                passes = opts.lsq_passes.clamp(1, max);
+                                warm = true;
+                                continue;
+                            }
+                            _ => break false,
+                        }
                     }
                     stats.lsq_retries += 1;
                     passes = passes.saturating_mul(2).min(max - used);
@@ -617,8 +641,11 @@ impl Oracle {
         ticks: &mut TickCounter,
         stats: &mut OracleStats,
     ) -> Option<u32> {
+        use super::lsq::RunPlan;
         use crate::charge_span;
-        use crate::ticks::costs::{LSQ_FINISH_ALPHA, LSQ_PASS_ALPHA, LSQ_SETUP_ALPHA};
+        use crate::ticks::costs::{
+            LSQ_FINISH_ALPHA, LSQ_PASS_ALPHA, LSQ_SAMPLE_ALPHA, LSQ_SETUP_ALPHA,
+        };
         crate::trace_scope!("oracle_lsq");
         let entries = self.lp.index.len() as u64;
         let rows = self.lp.row_lower.len() as u64;
@@ -654,29 +681,42 @@ impl Oracle {
         if logging && self.logged_objective.is_none() {
             self.logged_objective = Some((self.lsq.objective(), f64::NAN));
         }
-        let done = {
+        let plan = RunPlan {
+            passes,
+            log_every: if logging { LOG_SAMPLE_EVERY } else { 0 },
+            stop: opts.lsq_stop.map(|(p, tau)| (u64::from(p), tau.to_f64())),
+            trend: opts.lsq_extend.is_some(),
+        };
+        let run = {
             crate::trace_scope!("oracle_lsq_passes");
-            let done = if logging {
-                let offset = self.logged_samples.last().map_or(0, |s| s.pass);
-                self.lsq.run_sampled(
-                    input.lp,
-                    passes,
-                    LOG_SAMPLE_EVERY,
-                    offset,
-                    &mut self.logged_samples,
-                )
+            let offset = self.logged_samples.last().map_or(0, |s| s.pass);
+            let log = if logging {
+                Some(&mut self.logged_samples)
             } else {
-                self.lsq.run(input.lp, passes)
+                None
             };
-            let work = done * size;
+            let run = self.lsq.run_planned(input.lp, &plan, offset, log);
+            let work = run.done * size;
             charge_span!(
                 ticks,
                 LSQ_PASS_ALPHA * work,
                 "oracle_lsq_pass",
                 items = work
             );
-            done
+            run
         };
+        let sampled = run.samples * size;
+        if sampled > 0 {
+            crate::trace_scope!("oracle_lsq_sample");
+            charge_span!(
+                ticks,
+                LSQ_SAMPLE_ALPHA * sampled,
+                "oracle_lsq_sample",
+                items = sampled
+            );
+        }
+        let done = run.done;
+        self.last_trend = (run.q_mid, run.q_end);
         if logging && let Some(o) = self.logged_objective.as_mut() {
             o.1 = self.lsq.objective();
         }
@@ -687,13 +727,17 @@ impl Oracle {
             feasible
         };
         let work = done * size;
-        let cost = setup + LSQ_PASS_ALPHA * work + finish;
+        let cost = setup + LSQ_PASS_ALPHA * work + LSQ_SAMPLE_ALPHA * sampled + finish;
         self.spent += cost;
         stats.ticks += cost;
         stats.lsq_passes += done;
         stats.lsq_work += work;
         if feasible {
             stats.feasible += 1;
+            return None;
+        }
+        if run.stopped {
+            stats.lsq_stops += 1;
             return None;
         }
         Some(done as u32)

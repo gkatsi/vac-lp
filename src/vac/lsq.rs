@@ -52,6 +52,29 @@ pub struct LeastSquares {
     fill: Vec<usize>,
 }
 
+/// How [`LeastSquares::run_planned`] runs one batch of passes.
+pub struct RunPlan {
+    pub passes: u64,
+    /// Sample for the oracle log every this many passes (0: never).
+    pub log_every: u64,
+    /// Stop the batch at this pass when q falls below this threshold.
+    pub stop: Option<(u64, f64)>,
+    /// Sample q at the middle and the end of the batch.
+    pub trend: bool,
+}
+
+/// What [`LeastSquares::run_planned`] did.
+pub struct RunOutcome {
+    pub done: u64,
+    /// Stopped by `RunPlan::stop`.
+    pub stopped: bool,
+    /// q at the middle and the end (NaN unless `RunPlan::trend`).
+    pub q_mid: f64,
+    pub q_end: f64,
+    /// Samples taken for the options (not for the log alone).
+    pub samples: u64,
+}
+
 /// What one call reads: the restricted LP and how its columns and rows map
 /// to the model's.
 pub struct LsqInput<'a> {
@@ -200,33 +223,88 @@ impl LeastSquares {
         done
     }
 
-    /// [`Self::run`], sampling the point every `every` passes, after the
-    /// last and before the first into `out` (pass numbers offset by
-    /// `offset`). The sampling reads the state only, so the iterates are
-    /// those of `run`. For the oracle log; uncharged.
-    pub fn run_sampled(
+    /// [`Self::run`] with checkpoints: the point is sampled
+    /// ([`Self::sample`]) every `plan.log_every` passes for `log` (with the
+    /// pass numbers offset by `offset`, and once before the first pass), at
+    /// `plan.stop`'s pass, where the call stops if the sample's
+    /// [`LsqSample::q`] is below the threshold, and at the middle and the end
+    /// when `plan.trend` asks for them. Sampling reads the state only, so up
+    /// to a stop the iterates are those of `run`. `samples` in the result
+    /// counts the samples the options needed (the caller charges those; the
+    /// log's alone are free).
+    pub fn run_planned(
         &mut self,
         lp: &FeasibilityLp,
-        passes: u64,
-        every: u64,
+        plan: &RunPlan,
         offset: u32,
-        out: &mut Vec<LsqSample>,
-    ) -> u64 {
-        let every = every.max(1);
-        let mut done = 0;
-        out.push(self.sample(lp, offset));
-        while done < passes {
-            let want = every.min(passes - done);
-            let n = self.run(lp, want);
-            done += n;
-            if n > 0 {
-                out.push(self.sample(lp, offset.saturating_add(done as u32)));
+        mut log: Option<&mut Vec<LsqSample>>,
+    ) -> RunOutcome {
+        let passes = plan.passes;
+        let mid = passes / 2;
+        let mut out = RunOutcome {
+            done: 0,
+            stopped: false,
+            q_mid: f64::NAN,
+            q_end: f64::NAN,
+            samples: 0,
+        };
+        if let Some(l) = log.as_deref_mut() {
+            l.push(self.sample(lp, offset));
+        }
+        while out.done < passes {
+            let done = out.done;
+            let mut next = passes;
+            if log.is_some() && plan.log_every > 0 {
+                next = next.min((done / plan.log_every + 1) * plan.log_every);
             }
-            if n < want {
+            if let Some((p, _)) = plan.stop
+                && p > done
+            {
+                next = next.min(p);
+            }
+            if plan.trend && mid > done {
+                next = next.min(mid);
+            }
+            let want = next - done;
+            let n = self.run(lp, want);
+            out.done += n;
+            let short = n < want;
+            if n == 0 {
+                break;
+            }
+            let d = out.done;
+            let at_stop = plan.stop.is_some_and(|(p, _)| p == d) && !short;
+            let at_mid = plan.trend && d == mid && !short;
+            let at_end = plan.trend && (d == passes || short);
+            let logged = log.is_some()
+                && plan.log_every > 0
+                && (d.is_multiple_of(plan.log_every) || d == passes || short);
+            if at_stop || at_mid || at_end || logged {
+                let smp = self.sample(lp, offset.saturating_add(d as u32));
+                if at_stop || at_mid || at_end {
+                    out.samples += 1;
+                }
+                if let Some(l) = log.as_deref_mut()
+                    && logged
+                {
+                    l.push(smp);
+                }
+                if at_mid {
+                    out.q_mid = smp.q();
+                }
+                if at_end {
+                    out.q_end = smp.q();
+                }
+                if at_stop && plan.stop.is_some_and(|(_, tau)| smp.q() < tau) {
+                    out.stopped = true;
+                    break;
+                }
+            }
+            if short {
                 break;
             }
         }
-        done
+        out
     }
 
     /// The current point's distance bounds: the objective `‖R‖²` (an upper

@@ -59,6 +59,20 @@ pub struct LsqSample {
     pub ray_norm: f64,
 }
 
+impl LsqSample {
+    /// The lower bound on the distance over the upper bound, `margin /
+    /// (ray_norm · ‖R‖)`: 1 at a converged certificate, towards −∞ as the
+    /// residual vanishes. NaN when either norm is 0.
+    pub fn q(&self) -> f64 {
+        let r = self.objective.sqrt();
+        if r == 0.0 || self.ray_norm == 0.0 {
+            f64::NAN
+        } else {
+            self.margin / (self.ray_norm * r)
+        }
+    }
+}
+
 /// One oracle call.
 pub struct OracleCall<'a> {
     pub ticks: u64,

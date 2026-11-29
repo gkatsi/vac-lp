@@ -725,6 +725,12 @@ pub mod costs {
     /// (`oracle_compare`). Not calibrated: one read of each, priced at the
     /// least of the oracle's per-item constants.
     pub const ORACLE_COMPARE_ALPHA: u64 = 1;
+    /// A sample of the least-squares point for `OracleOptions::lsq_stop` or
+    /// `lsq_extend` (the objective, the margin of the projected residual and
+    /// its norm; `oracle_lsq_sample`): α per matrix entry, row and free
+    /// column of the restricted LP. Not calibrated: one sweep of the
+    /// entries like a pass, priced as `LSQ_PASS_ALPHA`.
+    pub const LSQ_SAMPLE_ALPHA: u64 = 2;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

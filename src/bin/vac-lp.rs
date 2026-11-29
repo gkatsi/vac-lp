@@ -1343,6 +1343,38 @@ fn main() {
             "--oracle-lsq-cold" => oracle.lsq_warm = false,
             "--oracle-skip-identical" => oracle.skip_identical = true,
             "--oracle-ladder-resume" => oracle.ladder_resume = true,
+            "--oracle-lsq-stop" => {
+                i += 1;
+                let v = args.get(i).and_then(|a| {
+                    let (p, t) = a.split_once(',')?;
+                    Some((p.parse::<u32>().ok()?, t.parse::<f64>().ok()?))
+                });
+                match v {
+                    Some((p, t)) if p > 0 && t.is_finite() && t.abs() < 1e9 => {
+                        oracle.lsq_stop = Some((p, millis(t)))
+                    }
+                    _ => {
+                        eprintln!("error: --oracle-lsq-stop requires <passes>,<q>");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--oracle-lsq-extend" => {
+                i += 1;
+                let v = args.get(i).and_then(|a| {
+                    let (t, k) = a.split_once(',')?;
+                    Some((t.parse::<f64>().ok()?, k.parse::<u32>().ok()?))
+                });
+                match v {
+                    Some((t, k)) if t.is_finite() && t.abs() < 1e9 => {
+                        oracle.lsq_extend = Some((millis(t), k))
+                    }
+                    _ => {
+                        eprintln!("error: --oracle-lsq-extend requires <q>,<batches>");
+                        process::exit(1);
+                    }
+                }
+            }
             "--oracle-min-theta" => {
                 i += 1;
                 match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
@@ -1682,6 +1714,16 @@ fn main() {
                 "  --oracle-ladder-resume  Experimental: start a stall ladder at twice the threshold"
             );
             eprintln!("                        where the last one found a direction");
+            eprintln!(
+                "  --oracle-lsq-stop <p>,<q>  Experimental: stop a least-squares call at pass p"
+            );
+            eprintln!("                        when its distance bound ratio is below q");
+            eprintln!(
+                "  --oracle-lsq-extend <q>,<k>  Experimental: up to k more least-squares batches at"
+            );
+            eprintln!(
+                "                        the same threshold when the ratio ends above q, rising"
+            );
             eprintln!("  --oracle-min-theta <q>  Only at theta >= q (default 2^-10)");
             eprintln!("  --oracle-max-calls <n>  At most n LPs per solve (default 1000)");
             eprintln!(
@@ -2323,7 +2365,7 @@ fn main() {
                 let o = &stats.oracle;
                 if o.calls > 0 || o.stall_ladders > 0 {
                     println!(
-                        "Oracle: calls={} directions={} no_direction={} steps={} ticks={} ({:.1}% of the run) stall_ladders={} rungs={} lsq_passes={} identical_skips={}",
+                        "Oracle: calls={} directions={} no_direction={} steps={} ticks={} ({:.1}% of the run) stall_ladders={} rungs={} lsq_passes={} identical_skips={} lsq_stops={} lsq_extensions={}",
                         o.calls,
                         o.directions,
                         o.no_direction,
@@ -2333,7 +2375,9 @@ fn main() {
                         o.stall_ladders,
                         o.stall_rungs,
                         o.lsq_passes,
-                        o.identical_skips
+                        o.identical_skips,
+                        o.lsq_stops,
+                        o.lsq_extensions
                     );
                 }
                 if stats.literal_family_blocks > 0 {
@@ -2679,7 +2723,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         {
             let o = &ctx.stats.oracle;
             format!(
-                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{},\"lsq_passes\":{},\"lsq_work\":{},\"lsq_retries\":{},\"identical_skips\":{},\"stall_ladders\":{},\"stall_rungs\":{},\"stall_steps\":{}}}",
+                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{},\"lsq_passes\":{},\"lsq_work\":{},\"lsq_retries\":{},\"identical_skips\":{},\"lsq_stops\":{},\"lsq_extensions\":{},\"stall_ladders\":{},\"stall_rungs\":{},\"stall_steps\":{}}}",
                 o.calls,
                 o.feasible,
                 o.infeasible,
@@ -2704,6 +2748,8 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
                 o.lsq_work,
                 o.lsq_retries,
                 o.identical_skips,
+                o.lsq_stops,
+                o.lsq_extensions,
                 o.stall_ladders,
                 o.stall_rungs,
                 o.stall_steps
@@ -2882,4 +2928,9 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
 enum OutputFormat {
     Text,
     Json,
+}
+
+/// `t` to the nearest thousandth, as a rational (option thresholds).
+fn millis(t: f64) -> Rational {
+    Rational::new((t * 1000.0).round() as i64, 1000)
 }
