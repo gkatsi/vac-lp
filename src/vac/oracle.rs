@@ -158,6 +158,9 @@ pub struct Oracle {
     /// The threshold at which the last ladder found a direction
     /// (`OracleOptions::ladder_resume`); `None` after a ladder that found none.
     last_success: Option<ActiveScalar>,
+    /// Whether any stall ladder of this solve has found a direction
+    /// (`OracleOptions::lsq_stop_after_success`).
+    any_success: bool,
 }
 
 /// A restricted problem, as [`Oracle::identical`] compares it.
@@ -228,6 +231,7 @@ impl Oracle {
     /// Record how a stall ladder ended: the threshold of its direction, if any.
     pub fn ladder_done(&mut self, success: Option<ActiveScalar>) {
         self.last_success = success;
+        self.any_success |= success.is_some();
     }
 
     /// Whether the restricted problem just built is identical to the one the
@@ -684,7 +688,10 @@ impl Oracle {
         let plan = RunPlan {
             passes,
             log_every: if logging { LOG_SAMPLE_EVERY } else { 0 },
-            stop: opts.lsq_stop.map(|(p, tau)| (u64::from(p), tau.to_f64())),
+            stop: opts
+                .lsq_stop
+                .filter(|_| self.any_success || !opts.lsq_stop_after_success)
+                .map(|(p, tau)| (u64::from(p), tau.to_f64())),
             trend: opts.lsq_extend.is_some(),
         };
         let run = {

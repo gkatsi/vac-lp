@@ -402,7 +402,7 @@ impl FoicOptions {
 /// least-squares direction at stalls). *Experimental*: `--oracle-certificate`.
 /// *Ablation*: `--oracle-lsq-unscaled`, `--oracle-lsq-cold`. *Experimental*:
 /// `--oracle-skip-identical`, `--oracle-ladder-resume`, `--oracle-lsq-stop`,
-/// `--oracle-lsq-extend`.
+/// `--oracle-lsq-stop-after-success`, `--oracle-lsq-extend`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
 /// so with the oracle on, ticks stay deterministic but are not a realistic
@@ -461,6 +461,10 @@ pub struct OracleOptions {
     /// tau: the call is heading for a feasible point. `(p, tau)`; `None`: off.
     /// *Experimental*.
     pub lsq_stop: Option<(u32, Rational)>,
+    /// Apply `lsq_stop` only once a stall ladder of the solve has found a
+    /// direction: the ladders before it build the warm start their success
+    /// needs. *Experimental*.
+    pub lsq_stop_after_success: bool,
     /// Least-squares backend: when a call ends without a direction but with
     /// q above tau and higher than at the call's middle (on the way to a
     /// certificate), run another `lsq_passes` passes at the same threshold,
@@ -513,6 +517,7 @@ impl Default for OracleOptions {
             skip_identical: false,
             ladder_resume: false,
             lsq_stop: None,
+            lsq_stop_after_success: false,
             lsq_extend: None,
         }
     }

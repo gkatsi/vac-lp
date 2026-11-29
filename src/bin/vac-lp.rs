@@ -1359,6 +1359,7 @@ fn main() {
                     }
                 }
             }
+            "--oracle-lsq-stop-after-success" => oracle.lsq_stop_after_success = true,
             "--oracle-lsq-extend" => {
                 i += 1;
                 let v = args.get(i).and_then(|a| {
@@ -1718,6 +1719,10 @@ fn main() {
                 "  --oracle-lsq-stop <p>,<q>  Experimental: stop a least-squares call at pass p"
             );
             eprintln!("                        when its distance bound ratio is below q");
+            eprintln!(
+                "  --oracle-lsq-stop-after-success  Experimental: only once a stall ladder has found"
+            );
+            eprintln!("                        a direction");
             eprintln!(
                 "  --oracle-lsq-extend <q>,<k>  Experimental: up to k more least-squares batches at"
             );
