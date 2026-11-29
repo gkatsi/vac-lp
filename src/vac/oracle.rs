@@ -32,6 +32,9 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::TickCounter;
 
+/// The oracle log samples the least-squares point every this many passes.
+const LOG_SAMPLE_EVERY: u64 = 10;
+
 /// Counters for the oracle, reported in the JSON output.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OracleStats {
@@ -137,6 +140,10 @@ pub struct Oracle {
     /// The least-squares objective at the start of the call's first batch
     /// and at the end of its last. Filled only while logging.
     logged_objective: Option<(f64, f64)>,
+    /// The least-squares point sampled every `LOG_SAMPLE_EVERY` passes in
+    /// the call ([`super::lsq::LeastSquares::sample`]). Filled only
+    /// while logging.
+    logged_samples: Vec<crate::oracle_log::LsqSample>,
     /// The restricted problem the last call in the current ladder solved
     /// (`OracleOptions::skip_identical`).
     previous: Previous,
@@ -291,6 +298,7 @@ impl Oracle {
         stats.calls += 1;
         let (start, passes_before) = (ticks.elapsed(), stats.lsq_passes);
         self.logged_objective = None;
+        self.logged_samples.clear();
         self.restrict(site, ticks, stats);
         if opts.skip_identical && self.identical(site, ticks, stats) {
             stats.identical_skips += 1;
@@ -367,6 +375,7 @@ impl Oracle {
             entries: self.lp.index.len(),
             rows_changed,
             objective: self.logged_objective.unwrap_or((f64::NAN, f64::NAN)),
+            samples: &self.logged_samples,
             fingerprint: h.finish(),
             passes: u32::try_from(passes).unwrap_or(u32::MAX),
             direction: found,
@@ -647,7 +656,18 @@ impl Oracle {
         }
         let done = {
             crate::trace_scope!("oracle_lsq_passes");
-            let done = self.lsq.run(input.lp, passes);
+            let done = if logging {
+                let offset = self.logged_samples.last().map_or(0, |s| s.pass);
+                self.lsq.run_sampled(
+                    input.lp,
+                    passes,
+                    LOG_SAMPLE_EVERY,
+                    offset,
+                    &mut self.logged_samples,
+                )
+            } else {
+                self.lsq.run(input.lp, passes)
+            };
             let work = done * size;
             charge_span!(
                 ticks,

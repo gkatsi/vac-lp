@@ -26,6 +26,7 @@
 
 use crate::feasibility_lp::FeasibilityLp;
 use crate::model::{ConstraintId, VarId};
+pub use crate::oracle_log::LsqSample;
 
 /// The backend's state: the warm start, by model column and row, and buffers
 /// reused from call to call.
@@ -197,6 +198,72 @@ impl LeastSquares {
             done += 1;
         }
         done
+    }
+
+    /// [`Self::run`], sampling the point every `every` passes, after the
+    /// last and before the first into `out` (pass numbers offset by
+    /// `offset`). The sampling reads the state only, so the iterates are
+    /// those of `run`. For the oracle log; uncharged.
+    pub fn run_sampled(
+        &mut self,
+        lp: &FeasibilityLp,
+        passes: u64,
+        every: u64,
+        offset: u32,
+        out: &mut Vec<LsqSample>,
+    ) -> u64 {
+        let every = every.max(1);
+        let mut done = 0;
+        out.push(self.sample(lp, offset));
+        while done < passes {
+            let want = every.min(passes - done);
+            let n = self.run(lp, want);
+            done += n;
+            if n > 0 {
+                out.push(self.sample(lp, offset.saturating_add(done as u32)));
+            }
+            if n < want {
+                break;
+            }
+        }
+        done
+    }
+
+    /// The current point's distance bounds: the objective `‖R‖²` (an upper
+    /// bound on the squared distance from `lower` to the image of the box,
+    /// `{A x − s}`), and the margin of `y`, the residual projected as in
+    /// [`Self::finish`]: `y·lower − max over the box of y·(A x − s)`. A
+    /// positive margin makes `y` a certificate, and `margin / ‖y‖` a lower
+    /// bound on that distance. All in the scaled rows. O(entries + rows).
+    pub fn sample(&self, lp: &FeasibilityLp, pass: u32) -> LsqSample {
+        let nr = lp.row_lower.len();
+        let y = |r: usize| {
+            let v = self.res[r];
+            let keep = v.abs() > 1e-12 * (self.w[r] + self.b[r].abs())
+                && !(v < 0.0 && self.u[r].is_infinite());
+            if keep { v } else { 0.0 }
+        };
+        let (mut margin, mut ray_norm2) = (0.0, 0.0);
+        for r in 0..nr {
+            let v = y(r);
+            ray_norm2 += v * v;
+            margin += v * self.b[r];
+            if v < 0.0 {
+                margin += v * self.u[r];
+            }
+        }
+        for k in 0..self.x.len() {
+            let g: f64 = (self.col_start[k]..self.col_start[k + 1])
+                .map(|e| self.col_val[e] * y(self.col_row[e] as usize))
+                .sum();
+            margin -= g.max(0.0);
+        }
+        LsqSample {
+            pass,
+            objective: self.objective(),
+            margin,
+            ray_norm: ray_norm2.sqrt(),
+        }
     }
 
     /// Save the warm start and write the residual, projected onto the cone
