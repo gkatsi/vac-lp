@@ -6,6 +6,9 @@
 # A fetch.sh that fails, or prints no such line, three polls in a row stops
 # the script with an error instead of polling on: a broken check must not
 # look like a slow run. One failure alone (a dropped connection) is retried.
+# A held task (fetch.sh's "held:" lines; Slurm holds a task whose launch
+# failed) stops the script too: it would never finish. Release it with
+# `scontrol release JOB_TASK` on the cluster and wait again.
 set -euo pipefail
 interval=300
 if [[ ${1-} == --interval ]]; then interval=$2; shift 2; fi
@@ -26,6 +29,11 @@ for env in "$@"; do
       continue
     fi
     failures=0
+    if held=$(grep '^  held: ' <<<"$out"); then
+      echo "$held" >&2
+      echo "wait.sh: $(basename "$env" .env) has held tasks, which never run on their own; release them (scontrol release) and wait again" >&2
+      exit 1
+    fi
     done_n=${progress%/*} total=${progress#*/}
     echo "$(date +%H:%M) $(basename "$env" .env): $progress"
     ((done_n == total)) && break

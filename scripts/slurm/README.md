@@ -41,7 +41,10 @@ Results do not stay on the cluster. Once a job has left the queue,
 `fetch.sh RUN.env --clean` brings the run home and deletes it remotely.
 `wait.sh RUN.env...` waits for runs to finish, polling `fetch.sh`, then does
 that for each; it stops with an error on any `fetch.sh` output it cannot
-read, rather than polling on. Use it instead of a hand-written polling loop.
+read, rather than polling on, and on a held task (Slurm requeues a task whose
+launch failed as held, and it never runs on its own; `fetch.sh` names it):
+release it with `scontrol release` and wait again. Use it instead of a
+hand-written polling loop.
 Clusters cap the number of files as well as space, and a full quota makes the
 next job's writes fail in its first minute. So a runner writes a few files per
 instance, not one per configuration: `vac-grid.sh` appends every

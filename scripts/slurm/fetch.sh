@@ -50,8 +50,13 @@ mkdir -p "$dest"
 rdir="$(printf %q "$remote_dir")"
 if [[ -n "$job_id" ]]; then
   # One line per state, e.g. "12 RUNNING", "300 PENDING"; empty when done.
-  ssh "$remote" "squeue -h -j $job_id -r -o %T 2>/dev/null | sort | uniq -c" |
-    sed 's/^/  queue: /' >&2 || true
+  # A held task (a launch failure is requeued held) never runs on its own:
+  # it gets a "held:" line naming it, which wait.sh stops on.
+  queue=$(ssh "$remote" "squeue -h -j $job_id -r -o '%i|%T|%r' 2>/dev/null" || true)
+  if [[ -n "$queue" ]]; then
+    cut -d'|' -f2 <<<"$queue" | sort | uniq -c | sed 's/^/  queue: /' >&2
+    awk -F'|' 'tolower($3) ~ /held/ { print "  held: " $1 " (" $3 ")" }' <<<"$queue" >&2
+  fi
 fi
 
 if ((clean)); then
