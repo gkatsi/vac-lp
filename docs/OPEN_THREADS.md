@@ -163,7 +163,11 @@ Other queues, not repeated here:
   least-squares objective stagnating is rejected: the rungs that
   eventually succeed are the slow descents. `NOTEBOOK.md`, "The
   least-squares stall ladder, rung by rung" and "the objective does not
-  show which rungs will fail".
+  show which rungs will fail". Tried on all corpora (2026-11-29): skipping
+  identical rungs rejected (it caps passes per LP and ends runs early),
+  resume at 2θ₁ and budget 30 save 3–4 % of time; a skip after a call that
+  met the stopping test is the untried variant ("Stall-ladder rules on all
+  corpora").
 - **Decision pending:** whether `step` becomes the default, with or without
   `--learn-lsq`. It costs the same per iteration under both.
 
