@@ -57,9 +57,11 @@
 //!                          nothing (a combination of rows the LP implies)
 //!   --cut-minimize <when>  In cutting-plane analysis, minimize a resolvent that
 //!                          is a clause: off, final (the last one), step (each),
-//!                          or step-reasons (each, along recorded reasons only)
-//!   --slack-literals       In cutting-plane analysis, replace a slack term under a
-//!                          virtual bound by a literal on the slack, added as a column
+//!                          or step-reasons (each, along recorded reasons only);
+//!                          default step
+//!   --no-slack-literals    In cutting-plane analysis, do not replace a slack term
+//!                          under a virtual bound by a literal on the slack (added as
+//!                          a column, on by default; --slack-literals turns it on)
 //!   --persistent-chain-blocks  With --slack-literals, keep a blocked chain of
 //!                          literals blocked for the rest of the solve (experimental)
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
@@ -695,7 +697,7 @@ fn main() {
     let mut knapsack_propagation = false;
     let mut cut_mode = vac_lp::cuts::CutMode::Off;
     let mut linear_cuts = true;
-    let mut cut_minimize = vac_lp::cuts::ClauseMinimization::Off;
+    let mut cut_minimize = vac_lp::cuts::ClauseMinimization::Step;
     let mut learned_last = true;
     let mut replay = true;
     let mut retract = true;
@@ -711,7 +713,7 @@ fn main() {
     let mut fold_min: Option<usize> = None;
     let mut test_columns: u32 = 0;
     let mut iteration_budget: Option<u64> = None;
-    let mut slack_literals = false;
+    let mut slack_literals = true;
     let mut persistent_chain_blocks = false;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
@@ -907,6 +909,7 @@ fn main() {
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
             "--no-linear-cuts" => linear_cuts = false,
             "--slack-literals" => slack_literals = true,
+            "--no-slack-literals" => slack_literals = false,
             "--persistent-chain-blocks" => persistent_chain_blocks = true,
             "--cut-minimize" => {
                 i += 1;
@@ -1610,10 +1613,10 @@ fn main() {
                 "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
             );
             eprintln!(
-                "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), step (each), or step-reasons (each, along recorded reasons only)"
+                "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), step (each), or step-reasons (each, along recorded reasons only); default step"
             );
             eprintln!(
-                "  --slack-literals      In cutting-plane analysis, replace a slack term under a virtual bound by a literal on the slack"
+                "  --no-slack-literals   In cutting-plane analysis, do not replace a slack term under a virtual bound by a literal on the slack (on by default)"
             );
             eprintln!(
                 "  --persistent-chain-blocks  With --slack-literals, keep a blocked chain of literals blocked for the rest of the solve (experimental)"

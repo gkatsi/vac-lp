@@ -1549,7 +1549,8 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   slack could be, and rounded up by the division otherwise. Unlike a literal's,
   neither choice is free when the trail bounds the slack strictly inside its
   range, and either can leave the divided reason no longer forcing its pivot.
-  With `--slack-literals` such a reason is prepared once more, each term the
+  With slack literals (on by default; `--no-slack-literals` turns them off)
+  such a reason is prepared once more, each term the
   division would weaken going through its bound's source: a term under a
   virtual bound is replaced by a literal, a term under a bound on the trail
   is cancelled with that bound's source, prepared with the slack as
@@ -1575,7 +1576,7 @@ allowance (`s ≤ u`, a θ-dependent virtual bound with no reason), or a bound
 pushed onto the slack on the trail, which bounds unassigned variables jointly.
 The learned row, its slacks substituted out, is then satisfied by the
 assignment, and propagation finds the same conflict again. With
-`--slack-literals`, once a learned row has left the trail satisfying it, and
+slack literals, once a learned row has left the trail satisfying it, and
 until the next EPT step, each later analysis states those bounds through
 literals before it is kept: a term `c·s` (`c > 0`) whose bound the
 violation needs is replaced, at the least threshold `t` with which the
@@ -1664,7 +1665,7 @@ learns rows several generations deep: the bound goes higher above the LP on
 some graphical models (MRF/Grid, CFN/Auction), at several times the work, and
 more instances end below the LP optimum.
 
-**Minimization** (`--cut-minimize`, experimental, off by default) removes false
+**Minimization** (`--cut-minimize`, `step` by default; `off` the ablation) removes false
 literals from the resolvent, as SAT solvers minimize a learned clause, in two
 ways. The clausal reason of a propagated literal is a greedy smallest set of
 its reason row's false literals that alone make the row propagate it, taken by
@@ -1703,7 +1704,7 @@ slack form that reads it tighter than the trail's, before it reports a
 conflict or a deduction, records it on the trail with row `i` as its reason.
 That entry wakes nothing (every reader already takes the tighter of the two)
 and can never make row `i` itself propagate, but it gives cutting-planes
-analysis a source to cancel the term through: row `i`'s definition. With `--slack-literals` a row has
+analysis a source to cancel the term through: row `i`'s definition. With slack literals a row has
 no allowance while a literal `ℓ = [s_i ≥ t]`, `t > u_i`, has its defining row
 `s_i − t·ℓ ≥ 0` blocked: analysis explains `s_i ≤ u_i` by `ℓ` false, and with
 that row blocked nothing reports `ℓ` true against it. A blocked row has no

@@ -223,7 +223,9 @@ pub struct PropagationOptions {
     /// with or without the pass through rows (`step-reasons` reads only the
     /// recorded reasons).
     ///
-    /// *Experimental*, off by default (`--cut-minimize`).
+    /// *Supported*: `step` by default (docs/NOTEBOOK.md, "The defaults: slack
+    /// literals, minimization and restarts"); `--cut-minimize off` is the
+    /// *Ablation*, the other values *Experimental*.
     pub cut_minimize: ClauseMinimization,
     /// Whether learned rows propagate after the model's rows and the groups,
     /// except the row just learned, which propagates first in the pass that
@@ -287,7 +289,9 @@ pub struct PropagationOptions {
     /// `s ≤ u + (U−u)·ℓ` (ALGORITHM.md §9.5). The run keeps the literals it added and
     /// reuses each at the same bound.
     ///
-    /// *Experimental*: `--slack-literals`, off by default.
+    /// *Supported*, on by default: it ends analyses that would otherwise
+    /// learn without end (docs/NOTEBOOK.md, "The defaults: slack literals,
+    /// minimization and restarts"). *Ablation*: `--no-slack-literals`.
     pub slack_literals: bool,
     /// A blocked chain of literals stays blocked for the rest of the solve:
     /// re-blocked after each theta change, restart and perturbation, which
@@ -314,7 +318,7 @@ impl Default for PropagationOptions {
             retract: true,
             cuts: CutMode::Off,
             linear_cuts: true,
-            cut_minimize: ClauseMinimization::Off,
+            cut_minimize: ClauseMinimization::Step,
             learned_last: true,
             quiet_rows: true,
             queue_seed: Some(DEFAULT_QUEUE_SEED),
@@ -322,7 +326,7 @@ impl Default for PropagationOptions {
             queue_adaptive: false,
             queue_vary_on_stall: true,
             test_columns: 0,
-            slack_literals: false,
+            slack_literals: true,
             persistent_chain_blocks: false,
         }
     }

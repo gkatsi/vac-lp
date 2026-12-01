@@ -2052,6 +2052,9 @@ fn slack_literals_are_kept_across_solves() {
         .collect();
     s.set_cut_mode(CutMode::Always);
     s.set_slack_literals(true);
+    // The scenario was found without minimization, which on it defines no
+    // literal in the third solve.
+    s.set_cut_minimize(vac_lp::cuts::ClauseMinimization::Off);
     s.set_collect_certificate(true);
     // The definitions (A) `a·x − t·ℓ ≥ b` of the live literals on the slacks
     // of model rows, as `(a, b, t)`: such a row followed by its (B), `−a·x +
