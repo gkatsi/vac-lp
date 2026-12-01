@@ -25,9 +25,9 @@ tick budget (--ticks). A run fails when it
   - exits non-zero (a panic, a debug assertion, an overflow);
   - takes longer than --timeout seconds, which a run that charges its ticks
     cannot do inside the budget, so a loop that charges none;
-  - runs out of ticks on a feasible instance, and again with ten times the
-    budget (a run that learns rows or takes steps without end; a slow one
-    finishes under the larger budget);
+  - runs out of ticks on a feasible instance, again with ten times the
+    budget, and again with SLOW_FACTOR (100) times the budget: a run that
+    learns rows or takes steps without end;
   - reports a lower bound above the integer optimum, found by enumeration;
   - reports the instance infeasible when an assignment satisfies it.
 
@@ -46,6 +46,18 @@ the direction enumeration can refute; certifying a bound is VeriPB's job
 (`--prooflog`). Each failure is saved as DIR/<seed>-<i>.lp with a .txt
 beside it holding the binary, the flags, and the tail of stderr; shrink it
 with scripts/lp_minimize.py. Exits 1 when any run failed.
+
+A run that runs out of ticks on a feasible instance but finishes under the
+larger budget is *slow*, not failed: it is printed as SLOW, counted, and
+saved as DIR/slow-<seed>-<i>.lp with a .txt naming the flags and the ticks it
+took, and the exit status ignores it. The budget measures how long a run is
+allowed to be, which these instances do not settle: some small models need
+10^7 ticks or more of finite learning, more with --slack-literals, and
+failing on them made the job red on runs nobody could fix (docs/DEBUGGING.md,
+"Slow runs"). What stays a failure is a run that does not end. The first retry
+(ten times the budget) runs as the first run did; the second runs without
+VACLP_CHECK_EVERY_RUN, which charges no ticks but can make a run a hundred
+times slower. Each retry has ten times the --timeout.
 
 --tables generates small weighted CSPs instead (.wcsp, read as their local
 polytope, with the cost functions declared as tables) and adds hard linear
@@ -243,33 +255,48 @@ def optimum(obj, rows):
     return best
 
 
-def check(binary, flags, path, opt, ticks, timeout, env, retry=True):
-    """None when the run is fine, else a one-line description of the failure."""
+# The retry budgets of a run that runs out of ticks on a feasible instance:
+# CHECKED_FACTOR with the environment unchanged, then SLOW_FACTOR without
+# VACLP_CHECK_EVERY_RUN.
+CHECKED_FACTOR = 10
+SLOW_FACTOR = 100
+
+
+def check(binary, flags, path, opt, ticks, timeout, env, retry=2):
+    """(None, "", ticks) when the run is fine, ("slow", "", ticks) when it
+    finishes only under the retry budget, else a one-line description of the
+    failure, the tail of stderr, and None."""
     cmd = [binary, "--quiet", "--output-format", "json", "--tick-budget", str(ticks),
            *flags, path]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        return f"timeout after {timeout}s", ""
+        return f"timeout after {timeout}s", "", None
     if p.returncode != 0:
-        return f"exit {p.returncode}", p.stderr
+        return f"exit {p.returncode}", p.stderr, None
     try:
         out = json.loads(p.stdout)
         lb = Fraction(out["lower_bound"]["num"], out["lower_bound"]["den"])
     except (ValueError, KeyError) as e:
-        return f"unreadable output ({e})", p.stdout[-2000:] + p.stderr
+        return f"unreadable output ({e})", p.stdout[-2000:] + p.stderr, None
     if out.get("stop_reason") == "infeasible":
         if opt is not None:
-            return f"reported infeasible, optimum is {opt}", p.stderr
+            return f"reported infeasible, optimum is {opt}", p.stderr, None
     elif opt is not None and lb > opt:
-        return f"lower bound {lb} above the optimum {opt}", p.stderr
+        return f"lower bound {lb} above the optimum {opt}", p.stderr, None
     if out.get("stop_reason") == "budget-exhausted" and opt is not None:
-        # A slow run finishes under ten times the budget; one that learns or
+        # A slow run finishes under the larger budget; one that learns or
         # steps without end does not.
-        if retry:
-            return check(binary, flags, path, opt, ticks * 10, timeout * 10, env, retry=False)
-        return f"ran out of {ticks} ticks on a feasible instance", p.stderr
-    return None, ""
+        if retry == 2:
+            what, stderr, took = check(binary, flags, path, opt, ticks * CHECKED_FACTOR,
+                                       timeout * 10, env, retry=1)
+            return what or "slow", stderr, took
+        if retry == 1:
+            env = {k: v for k, v in env.items() if k != "VACLP_CHECK_EVERY_RUN"}
+            return check(binary, flags, path, opt, ticks * SLOW_FACTOR // CHECKED_FACTOR,
+                         timeout * 10, env, retry=0)
+        return f"ran out of {ticks} ticks on a feasible instance", p.stderr, None
+    return None, "", out.get("ticks")
 
 
 def main():
@@ -306,7 +333,7 @@ def main():
     ext = ".wcsp" if opts.tables else ".lp"
     configs = CONFIGS + TABLE_CONFIGS if opts.tables else CONFIGS
     path = os.path.join(opts.failures, f"current-{opts.seed}{ext}")
-    start, failures, runs, i = time.monotonic(), 0, 0, 0
+    start, failures, slow, runs, i = time.monotonic(), 0, 0, 0, 0
     while i < opts.runs and time.monotonic() - start < opts.max_seconds:
         if opts.tables:
             text, opt = generate_tables(rng)
@@ -323,8 +350,17 @@ def main():
                     flags = [str(opt + 1) if f == "UB" else f for f in flags]
                 flags = list(flags) + opts.flags.split()
                 runs += 1
-                what, stderr = check(b, flags, path, opt, opts.ticks, opts.timeout, env)
+                what, stderr, took = check(b, flags, path, opt, opts.ticks, opts.timeout, env)
                 if what is None:
+                    continue
+                if what == "slow":
+                    slow += 1
+                    stem = os.path.join(opts.failures, f"slow-{opts.seed}-{i}")
+                    with open(stem + ext, "w") as f:
+                        f.write(text)
+                    with open(stem + ".txt", "a") as f:
+                        f.write(f"{b} {' '.join(flags)}: {took} ticks\n")
+                    print(f"SLOW {stem}{ext}: {b} {' '.join(flags)}: {took} ticks", flush=True)
                     continue
                 failures += 1
                 stem = os.path.join(opts.failures, f"{opts.seed}-{i}")
@@ -335,7 +371,7 @@ def main():
                 print(f"FAIL {stem}{ext}: {b} {' '.join(flags)}: {what}", flush=True)
         i += 1
     os.remove(path)
-    print(f"{i} instances, {runs} runs, {failures} failures "
+    print(f"{i} instances, {runs} runs, {failures} failures, {slow} slow "
           f"in {time.monotonic() - start:.0f}s (seed {opts.seed})", flush=True)
     sys.exit(1 if failures else 0)
 

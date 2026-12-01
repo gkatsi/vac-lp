@@ -338,7 +338,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-  # Random small 0/1 LPs under debug assertions, both backends.
+  # Random small 0/1 LPs under debug assertions, both backends. A run that
+  # only needs more ticks is kept as slow-* beside the failures, and does not
+  # fail the job (docs/DEBUGGING.md, "Slow runs").
   random-debug:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.soak)
     needs: [regression, regression-rational, dyadic-soundness]

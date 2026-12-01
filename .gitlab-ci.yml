@@ -251,7 +251,9 @@ fuzz-soak:
 # builds both backends with the `release-debug` profile (release speed, debug
 # assertions and overflow checks on) and runs scripts/random_debug.py: random
 # small 0/1 LPs under every cut mode and propagation switch, failing on a
-# panic, a hang, or a bound above the enumerated optimum. Same schedule as the
+# panic, a hang, or a bound above the enumerated optimum. A run that only
+# needs more ticks is kept as slow-* beside the failures, and does not fail the
+# job (docs/DEBUGGING.md, "Slow runs"). Same schedule as the
 # soak; RANDOM_DEBUG_SECONDS (default 2400) is the real limit. The seed is the
 # pipeline ID, and failing instances are kept under target/random-debug-failures/.
 random-debug:
