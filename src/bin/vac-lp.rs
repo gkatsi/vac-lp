@@ -48,7 +48,8 @@
 //!                          restarting with each (same as --cut-mode restart)
 //!   --learn-lsq            Learning with the least-squares direction at stalls: --cut-mode
 //!                          always --oracle-directions --oracle-backend least-squares
-//!                          --oracle-no-fixpoints --oracle-at-stall 20 (later flags override)
+//!                          --oracle-no-fixpoints --oracle-at-stall 20 --oracle-lsq-stop 30,-10
+//!                          --oracle-lsq-stop-first -100 (later flags override)
 //!   --cut-mode <m>         When to learn cutting planes: off, restart, retry (after
 //!                          the LP analysis fails, inside it), level (as retry, then
 //!                          first until the threshold changes) or always
@@ -1296,6 +1297,8 @@ fn main() {
                 oracle.backend = vac_lp::vac::OracleBackend::LeastSquares;
                 oracle.at_fixpoints = false;
                 oracle.stall_tries = 20;
+                oracle.lsq_stop = Some((30, Rational::from(-10)));
+                oracle.lsq_stop_first = Some(Rational::from(-100));
             }
             "--oracle-backend" => {
                 i += 1;
@@ -1358,6 +1361,10 @@ fn main() {
                         process::exit(1);
                     }
                 }
+            }
+            "--no-oracle-lsq-stop" => {
+                oracle.lsq_stop = None;
+                oracle.lsq_stop_first = None;
             }
             "--oracle-lsq-stop-first" => {
                 i += 1;
@@ -1594,7 +1601,10 @@ fn main() {
                 "                        always --oracle-directions --oracle-backend least-squares"
             );
             eprintln!(
-                "                        --oracle-no-fixpoints --oracle-at-stall 20 (later flags override)"
+                "                        --oracle-no-fixpoints --oracle-at-stall 20 --oracle-lsq-stop 30,-10"
+            );
+            eprintln!(
+                "                        --oracle-lsq-stop-first -100 (later flags override)"
             );
             eprintln!(
                 "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
@@ -1734,6 +1744,7 @@ fn main() {
                 "  --oracle-lsq-stop-first <q>  Experimental: --oracle-lsq-stop's threshold until a"
             );
             eprintln!("                        stall ladder has found a direction");
+            eprintln!("  --no-oracle-lsq-stop  Ablation: neither stop (both set by --learn-lsq)");
             eprintln!(
                 "  --oracle-lsq-extend <q>,<k>  Experimental: up to k more least-squares batches at"
             );

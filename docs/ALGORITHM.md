@@ -457,8 +457,14 @@ checked, including steps that lower a multiplier).
 
 **Recommended with learning** (`--learn-lsq`): `--cut-mode always
 --oracle-directions --oracle-backend least-squares --oracle-no-fixpoints
---oracle-at-stall 20`, the least-squares oracle at stalls only, with learned
-rows (§9.5) in the restricted LP. On the PB and MaxSAT corpora it reaches the
+--oracle-at-stall 20 --oracle-lsq-stop 30,-10 --oracle-lsq-stop-first -100`,
+the least-squares oracle at stalls only, with learned rows (§9.5) in the
+restricted LP. The two stops end a least-squares call at pass 30 when its
+distance bound shows it heading for a feasible point (ratio below −10, or −100
+until a stall ladder of the solve has found a direction); on PB/MaxSAT and
+evalgm they save 10–16 % of the time, bounds up more often than down
+(docs/NOTEBOOK.md, "The least-squares stop at −100 before the first success,
+−10 after"; `--no-oracle-lsq-stop` turns both off). On the PB and MaxSAT corpora it reaches the
 bound of learning alone in about the same time, and a higher one given more
 (docs/NOTEBOOK.md, "The bound against time, with learning and the
 least-squares oracle"). The oracle stays off by default: without learning it
