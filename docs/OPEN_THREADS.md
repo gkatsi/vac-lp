@@ -68,7 +68,7 @@ Other queues, not repeated here:
   small models, in F∅IC at the start of a later solve; interior has no
   failure in 4·10^5 (seeds 1, 103, 104, 105). On an infeasible LP it climbs
   the same ascent with larger steps and reaches the objective's range sooner
-  ("F∅IC does not end after a change, with literals", below).
+  (NOTEBOOK.md, "The long F∅IC runs with slack literals are gone", 2026-12-01).
 - **Evidence:** `NOTEBOOK.md`, "Near and watched clauses as the default";
   `experiments/2026-11-14-mse18-watched/interior-gain.py`.
 - **Next:** split the rule (`--step-rule interior-directions` /
@@ -325,7 +325,7 @@ Other queues, not repeated here:
   - The three ParametricRBACMaintenance instances that spend the budget:
     median 1.06–1.14θ, runs of 59–95.
   - Not only with learning: F∅IC's 35 passes of tiny steps on IS17 and the
-    1710 passes of #4432 ("F∅IC does not end after a change, with literals") are
+    1710 passes of #4432 (NOTEBOOK.md, 2026-11-18 and 2026-12-01) were
     long runs of small gains at one θ.
 - **Exactly θ is not the signature.** On the 37 instances
   (`experiments/2026-11-19-pricing-ablation/`, `ramp_analyze.py`) the median
@@ -371,7 +371,9 @@ Other queues, not repeated here:
   its time goes.
 - **Next:** nothing on F∅IC itself. The long F∅IC runs that started this thread (35 passes on IS17, 9·10^8 ticks on
   #11166) are outliers; `--foic-rounds` or the rate-of-gain controller covers
-  them.
+  them. The sweep's runs with slack literals (#4432, #29150, #11166) ended
+  with changes to the literals, and a fresh sweep has none (NOTEBOOK.md, "The
+  long F∅IC runs with slack literals are gone", 2026-12-01).
 
 ### Nested-support rows: dynamic detection
 - **Status:** the structural version is on by default (bc37d7dd).
@@ -734,38 +736,6 @@ such failures, and check their proofs.
 - **Why:** with both, the root closure only grows across solves, and the
   model can be folded in place (one matrix instead of the original and the
   folded copy; see "Memory on very large MaxSAT instances").
-
-### F∅IC does not end after a change, with literals
-- **Status:** seen 2026-11-18 on `integer-variables`, put off; not caused by
-  the literal registry kept across solves (the commit before it loops too).
-- **What:** in `slack_literals_across_solves` (`--cut-mode always
-  --slack-literals`), 1 in about 10^5 models loops in the first F∅IC of a
-  solve after a row is added or changed, so the root closure never runs.
-  Seed 104 #4432: the model with its learned rows has an infeasible LP, and
-  F∅IC climbs at a near-constant rate (9.88 to 22.24 in 72305 passes,
-  10^9 ticks), the ascent of "Pure-LP mode does not terminate on an
-  infeasible LP" below. Seed 103 #29150: the LP is feasible (optimum 15.54)
-  and the integer problem is not; each pass gains just above the tolerance,
-  and the solve ends infeasible after 15204 passes, 4·10^8 ticks. Without
-  literals both are refuted in 3·10^4 ticks, and a fresh solve of the same
-  rows and columns in under 6·10^5: the loop needs the warm-started dual.
-  Under `--step-rule interior` (which F∅IC's row knapsack follows) #29150
-  takes another path and ends at once, but #4432 still climbs: 1710
-  passes from 9.94 to 36.002, stopped by the objective's range (36) at
-  9.4·10^7 ticks. The sweep under that rule (`VACLP_FUZZ_STEP_RULE=interior`,
-  seeds 1, 103, 104, 105, 4·10^5 models) has no failure, and the learning
-  guard engages in 18 solves. The ascent itself is VAC's on an infeasible LP
-  and cannot be avoided; what can change is how soon the solve is refuted
-  (the root closure, the objective's range).
-- **What would move it:** compare the warm and the fresh F∅IC passes on
-  #4432. Candidate fixes: the root closure once before the first F∅IC of a
-  solve, or ending F∅IC on a run of small gains; either needs the default
-  bounds and ticks checked.
-- **Evidence:** the models are in `experiments/2026-11-18-literals-across-solves/`
-  (README). A third (2026-11-21, seed 108 #11166,
-  `experiments/2026-11-21-slack-sources/`): feasible, F∅IC takes 9.25·10^8
-  ticks over 336 rows with decaying gains, 13.96 → 14.10, then the VAC loop
-  converges in under 10^7.
 
 ### Pure-LP mode does not terminate on an infeasible LP
 - **Status:** known, unfixed.
