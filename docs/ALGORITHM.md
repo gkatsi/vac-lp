@@ -912,7 +912,9 @@ multiplier, a reduced cost or the bound unrepresentable is blocked until θ
 decreases (§5.1). Blocking is per row, for every family: a blocked row
 propagates nothing and is not resolved through, and a family checks the flag
 wherever it uses a row, including inside `propagate` for an instance already
-queued when its row became blocked.
+queued when its row became blocked. The root closure may have been extended
+while a row was blocked, so the rows blocked when the flags are cleared are
+queued at the next extension of the closure (outside pure-LP mode).
 
 ### 7.5 Table Propagation
 

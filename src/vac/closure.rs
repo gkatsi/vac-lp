@@ -110,9 +110,9 @@ pub(super) fn rebuild_BC_closure(
 /// we report a conflict to prune.
 ///
 /// Rows from `new_rows` on joined the matrix (learned rows) after the closure
-/// was last built or extended, and the rows in `released` were given back by
-/// a group propagator since; both are enqueued too, so that the closure is
-/// the one a rebuild would reach.
+/// was last built or extended, and the rows in `requeue` were given back by
+/// a group propagator or unblocked since; both are enqueued too, so that the
+/// closure is the one a rebuild would reach.
 #[allow(non_snake_case)] // BC = bound consistency
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extend_BC_closure(
@@ -121,7 +121,7 @@ pub(super) fn extend_BC_closure(
     ticks: &mut TickCounter,
     new_fixings: &[(VarId, bool)],
     new_rows: usize,
-    released: &[ConstraintId],
+    requeue: impl IntoIterator<Item = ConstraintId>,
     trail: &mut Trail,
     slack: &mut ConstraintSlack,
     queue: &mut PropQueue,
@@ -169,7 +169,7 @@ pub(super) fn extend_BC_closure(
     for i in new_rows..problem.matrix.num_constraints() {
         enqueue_bc(queue, ConstraintId(i as u32));
     }
-    for &c in released {
+    for c in requeue {
         enqueue_bc(queue, c);
     }
 

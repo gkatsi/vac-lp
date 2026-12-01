@@ -634,6 +634,10 @@ such failures, and check their proofs.
   3·10^10 ticks (about 110 s: the ticks underprice this learning by more
   than 2.5×) or 15 GB; with `--learn-lsq` 10, 4 and 1. `NOTEBOOK.md`, "The
   least-squares oracle on evalgm, and merging it".
+- **Also** CI 616857-3125 (rational, `--perturb-on-stall 3 --perturb-mode
+  both --cut-mode always --cut-minimize step`, 2026-12-01): 1.45·10⁸ ticks at
+  968af4b7, 4.0·10⁷ on HEAD, 8.1·10⁶ with `--slack-literals` (NOTEBOOK.md,
+  "Rows unblocked when θ decreases are propagated over the root closure").
 - **Unexplained leftovers:** two sweep runs that spent their budget in a later
   solve (dyadic seed 110 #75285, rational seed 119 #41767) no longer fail;
   on `always-4-755` literals end at 21.69 against 26.61 without them.

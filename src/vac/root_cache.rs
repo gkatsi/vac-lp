@@ -183,6 +183,10 @@ pub(super) struct RootClosureCache {
     pub(super) propagation_buffers: PropagationBuffers,
     pub(super) valid: bool,
     pub(super) rc_fixed_len: usize,
+    /// Counts the changes of the root closure: each build, and each extension
+    /// that fixed something or took new reduced-cost fixings. The closure can
+    /// grow without new fixings, when rows given back or unblocked propagate.
+    closure_epoch: u64,
     pub(super) root_len: usize,
     /// End of the persistent `[root | virtual assignments]` trail prefix.
     pub(super) virtual_end: usize,
@@ -270,8 +274,8 @@ pub(super) struct RootClosureCache {
     pub(super) vbase_valid: bool,
     /// Theta the seed base was built for; a change forces a full rebuild.
     pub(super) vbase_theta: Option<ActiveScalar>,
-    /// Root epoch (`rc_fixed_len`) the seed base was built for.
-    pub(super) vbase_rc_fixed_len: usize,
+    /// The root closure (`closure_epoch`) the seed base was built for.
+    vbase_closure_epoch: u64,
     /// The slack counterpart of `seed_value`: how far each inequality row may
     /// exceed its right-hand side at the current theta, or [`NO_LE_SIDE`]
     /// (see [`PropagationContext::le_allowance`]). Rebuilt with the seed base
@@ -315,6 +319,10 @@ pub(super) struct RootClosureCache {
     /// the last pass: the next pass refolds the whole working matrix and
     /// propagates them over the root closure.
     released_rows: Vec<ConstraintId>,
+    /// Rows that were blocked while the root closure was valid, unblocked
+    /// since (see [`Self::unblock_rows`]): a blocked row propagates nothing,
+    /// so the next pass propagates them over the root closure.
+    unblocked_rows: Vec<ConstraintId>,
     /// The layout `queue` was built over ([`Propagators::layout_generation`]).
     pub(super) queue_generation: u64,
     /// Rows whose `≤` allowance has been computed: those past it were added
@@ -480,6 +488,7 @@ impl RootClosureCache {
                 + vec_bytes(&self.le_changed)
                 + vec_bytes(&self.lowered)
                 + vec_bytes(&self.released_rows)
+                + vec_bytes(&self.unblocked_rows)
                 + vec_bytes(&self.fallback_replay)
                 + vec_bytes(&self.bc_log)
                 + vec_bytes(&self.literal_dirty),
@@ -561,6 +570,41 @@ impl RootClosureCache {
         self.released_rows.push(c);
     }
 
+    /// The working trail when the root closure has not changed: keep the
+    /// suffix the step left when asked to, else roll it back.
+    fn keep_or_roll_back_suffix(&mut self, keep_suffix: bool, ticks: &mut TickCounter) {
+        if keep_suffix && !self.rows_added {
+            // Keep the suffix: `apply_virtual_seeds` retracts what the step
+            // invalidated, or rolls it back if the base is rebuilt.
+            self.suffix_on_trail = true;
+            self.slack_matches_vbase = false;
+        } else {
+            if keep_suffix {
+                self.retract_stats.fallbacks += 1;
+                self.retract_stats.fallback_closure += 1;
+                self.record_fallback_replay(ticks);
+            }
+            self.roll_back_suffix(ticks);
+        }
+    }
+
+    /// Clear every row's blocked flag, keeping the rows that held one for the
+    /// next pass to propagate over the root closure. The closure was built or
+    /// extended while they propagated nothing, so without them it can stop
+    /// short of the fixpoint a rebuild would reach.
+    pub(super) fn unblock_rows(&mut self, rc: &mut ReducedCosts) {
+        // Pure-LP mode fixes nothing at the root, as with released rows.
+        if self.valid && !self.pure_lp {
+            self.unblocked_rows.extend(
+                rc.blocked_candidates()
+                    .iter()
+                    .copied()
+                    .filter(|&c| rc.blocked_constraint(c)),
+            );
+        }
+        rc.reset_blocked_constraint_flags();
+    }
+
     pub(super) fn new(
         matrix: &ConstraintMatrix,
         num_vars: usize,
@@ -592,6 +636,7 @@ impl RootClosureCache {
             propagation_buffers: PropagationBuffers::default(),
             valid: false,
             rc_fixed_len: 0,
+            closure_epoch: 0,
             root_len: 0,
             virtual_end: 0,
             slack_matches_vbase: false,
@@ -621,7 +666,7 @@ impl RootClosureCache {
             root_range: Vec::new(),
             vbase_valid: false,
             vbase_theta: None,
-            vbase_rc_fixed_len: usize::MAX,
+            vbase_closure_epoch: u64::MAX,
             le_allowance: vec![NO_LE_SIDE; matrix.num_constraints()],
             literal_rows: Vec::new(),
             slack_row_of_literal: Vec::new(),
@@ -637,6 +682,7 @@ impl RootClosureCache {
             rows_added: false,
             closure_rows: 0,
             released_rows: Vec::new(),
+            unblocked_rows: Vec::new(),
             le_fresh: 0,
             buckets: MagnitudeBuckets::default(),
             theta_buckets: false,
@@ -684,6 +730,8 @@ impl RootClosureCache {
         // A first build propagates every row and refolds after.
         let refolded = self.valid && !self.released_rows.is_empty();
         let release_due = refolded && !self.pure_lp;
+        // Rows unblocked since the closure was last extended propagate over it.
+        let unblock_due = self.valid && !self.unblocked_rows.is_empty();
         if refolded {
             self.refold(problem, crisp_set, groups, ticks);
         }
@@ -707,6 +755,7 @@ impl RootClosureCache {
         if !self.valid {
             // The closure is built afresh: every row's range is taken again.
             self.root_range.clear();
+            self.unblocked_rows.clear();
             // Proof-log: capture the root closure C(0) — literals forced by the
             // rows alone, independent of any rc-fixing — so the emitter can fold
             // them into the *first* rc-fixing group's `pol`s. The seeded build
@@ -780,6 +829,7 @@ impl RootClosureCache {
             }
             self.valid = true;
             self.rc_fixed_len = rc_fixed.len();
+            self.closure_epoch += 1;
             self.closure_rows = self.folded_matrix.num_constraints();
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
@@ -788,20 +838,25 @@ impl RootClosureCache {
             // runs pre-F∅IC, and banking mutates `rc`, which would break the
             // unfolded dual identity F∅IC's accounting (and verification)
             // relies on. `vac_with_stats` banks it right after F∅IC instead.
-        } else if rc_fixed.len() != self.rc_fixed_len || release_due {
-            // `rc_fixed` grew (it only ever grows). Extend the existing closure
+        } else if rc_fixed.len() != self.rc_fixed_len || release_due || unblock_due {
+            // `rc_fixed` grew (it only ever grows), rows were given back, or
+            // rows were unblocked. Extend the existing closure
             // incrementally instead of rebuilding from scratch: seed only the
             // new fixings, propagate only their cascade. The new literals land at
             // the top of the trail (above `root_len`); record them in `crisp_set`
             // and advance `root_len` so the CA wall covers them too.
             let prev_root_len = self.root_len;
+            let fixings_grew = rc_fixed.len() != self.rc_fixed_len;
             let conflict = extend_BC_closure(
                 &folded_problem,
                 rc,
                 ticks,
                 &rc_fixed[self.rc_fixed_len..],
                 self.closure_rows,
-                &self.released_rows,
+                self.released_rows
+                    .iter()
+                    .chain(&self.unblocked_rows)
+                    .copied(),
                 &mut self.root_trail,
                 &mut self.root_slack,
                 &mut self.queue,
@@ -809,8 +864,13 @@ impl RootClosureCache {
                 groups,
             )
             .is_some();
+            let grew = fixings_grew || self.root_trail.len() != prev_root_len;
+            if grew {
+                self.closure_epoch += 1;
+            }
             self.rc_fixed_len = rc_fixed.len();
             self.closure_rows = self.folded_matrix.num_constraints();
+            self.unblocked_rows.clear();
             let mut patched: u64 = 0;
             for (j, v) in self.root_trail.entries_from(prev_root_len) {
                 crisp_set[j.0 as usize] = Some(v);
@@ -846,22 +906,24 @@ impl RootClosureCache {
                     InfeasibilitySource::BoundConsistency,
                 ));
             }
-            bank_closure_forcings(&self.root_trail, prev_root_len, rc);
-            self.trail.reset_from(&self.root_trail);
-            self.root_len = self.trail.len();
-            self.virtual_end = self.root_len;
-        } else if keep_suffix && !self.rows_added {
-            // Keep the suffix: `apply_virtual_seeds` retracts what the step
-            // invalidated, or rolls it back if the base is rebuilt.
-            self.suffix_on_trail = true;
-            self.slack_matches_vbase = false;
-        } else {
-            if keep_suffix {
-                self.retract_stats.fallbacks += 1;
-                self.retract_stats.fallback_closure += 1;
-                self.record_fallback_replay(ticks);
+            if grew || release_due {
+                if keep_suffix && !fixings_grew && !release_due {
+                    // Counted above for the other causes.
+                    self.retract_stats.fallbacks += 1;
+                    self.retract_stats.fallback_closure += 1;
+                    self.record_fallback_replay(ticks);
+                }
+                bank_closure_forcings(&self.root_trail, prev_root_len, rc);
+                self.trail.reset_from(&self.root_trail);
+                self.root_len = self.trail.len();
+                self.virtual_end = self.root_len;
+            } else {
+                // The unblocked rows forced nothing: the closure, and so the
+                // seed base over it, stand.
+                self.keep_or_roll_back_suffix(keep_suffix, ticks);
             }
-            self.roll_back_suffix(ticks);
+        } else {
+            self.keep_or_roll_back_suffix(keep_suffix, ticks);
         }
         // The working trail now contains the root closure and, when the root did
         // not change, the persistent virtual segment. Working slack now matches
@@ -1355,7 +1417,7 @@ impl RootClosureCache {
         // the quiet sets: a theta change, a refold (which leaves every range
         // alone), an added row (which starts outside the sets) or an
         // invalidated base keeps them.
-        let closure_moved = self.vbase_rc_fixed_len != self.rc_fixed_len;
+        let closure_moved = self.vbase_closure_epoch != self.closure_epoch;
         let rebuild =
             closure_moved || !self.vbase_valid || self.vbase_theta.as_ref() != Some(&theta);
         if rebuild {
@@ -1626,7 +1688,7 @@ impl RootClosureCache {
         self.rebuild_le_allowance(rc, theta, ticks);
         self.vbase_valid = true;
         self.vbase_theta = Some(theta);
-        self.vbase_rc_fixed_len = self.rc_fixed_len;
+        self.vbase_closure_epoch = self.closure_epoch;
     }
 
     /// Recompute every row's `≤` allowance at `theta`.
@@ -1761,7 +1823,7 @@ impl RootClosureCache {
         self.theta_buckets
             && self.vbase_valid
             && self.vbase_theta == Some(theta)
-            && self.vbase_rc_fixed_len == self.rc_fixed_len
+            && self.vbase_closure_epoch == self.closure_epoch
             && rc_fixed_len == self.rc_fixed_len
     }
 
@@ -1882,7 +1944,7 @@ impl RootClosureCache {
         // If the base is stale for any other reason, skip — the next
         // `apply_virtual_seeds` will rebuild it from scratch. Charged after the
         // gate: an early return here evaluates no seed at all.
-        if !self.vbase_valid || self.vbase_rc_fixed_len != self.rc_fixed_len {
+        if !self.vbase_valid || self.vbase_closure_epoch != self.closure_epoch {
             return;
         }
         if self.vbase_theta.as_ref() != Some(&theta) {

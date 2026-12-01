@@ -2532,7 +2532,7 @@ pub fn vac_with_stats(
                 }
                 theta = lower;
                 rc.reset_rounding_zero_flags();
-                rc.reset_blocked_constraint_flags();
+                root_cache.unblock_rows(rc);
                 reblock_chains = true;
                 root_cache.clear_le_suppression();
                 if lowering {
@@ -2548,7 +2548,7 @@ pub fn vac_with_stats(
         if runs.restart(rc, ticks, stats, &mut order) {
             theta = initial_theta(nv, rc, &crisp_set);
             rc.reset_rounding_zero_flags();
-            rc.reset_blocked_constraint_flags();
+            root_cache.unblock_rows(rc);
             reblock_chains = true;
             root_cache.clear_le_suppression();
             // The seed base is rebuilt when theta changes, which a restart
@@ -2714,7 +2714,7 @@ pub fn vac_with_stats(
                 runs.begin_after_move(rc, ticks, stats);
                 theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();
-                rc.reset_blocked_constraint_flags();
+                root_cache.unblock_rows(rc);
                 reblock_chains = true;
                 root_cache.clear_le_suppression();
                 root_cache.invalidate_virtual_base();
@@ -2747,7 +2747,7 @@ pub fn vac_with_stats(
                 runs.begin_after_move(rc, ticks, stats);
                 theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();
-                rc.reset_blocked_constraint_flags();
+                root_cache.unblock_rows(rc);
                 reblock_chains = true;
                 root_cache.clear_le_suppression();
                 root_cache.invalidate_virtual_base();
@@ -2760,7 +2760,7 @@ pub fn vac_with_stats(
             runs.begin_after_move(rc, ticks, stats);
             theta = initial_theta(nv, rc, &crisp_set);
             rc.reset_rounding_zero_flags();
-            rc.reset_blocked_constraint_flags();
+            root_cache.unblock_rows(rc);
             reblock_chains = true;
             root_cache.clear_le_suppression();
             root_cache.invalidate_virtual_base();
