@@ -1359,7 +1359,18 @@ fn main() {
                     }
                 }
             }
-            "--oracle-lsq-stop-after-success" => oracle.lsq_stop_after_success = true,
+            "--oracle-lsq-stop-first" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<f64>().ok()) {
+                    Some(t) if t.is_finite() && t.abs() < 1e9 => {
+                        oracle.lsq_stop_first = Some(millis(t))
+                    }
+                    _ => {
+                        eprintln!("error: --oracle-lsq-stop-first requires a threshold");
+                        process::exit(1);
+                    }
+                }
+            }
             "--oracle-lsq-extend" => {
                 i += 1;
                 let v = args.get(i).and_then(|a| {
@@ -1720,9 +1731,9 @@ fn main() {
             );
             eprintln!("                        when its distance bound ratio is below q");
             eprintln!(
-                "  --oracle-lsq-stop-after-success  Experimental: only once a stall ladder has found"
+                "  --oracle-lsq-stop-first <q>  Experimental: --oracle-lsq-stop's threshold until a"
             );
-            eprintln!("                        a direction");
+            eprintln!("                        stall ladder has found a direction");
             eprintln!(
                 "  --oracle-lsq-extend <q>,<k>  Experimental: up to k more least-squares batches at"
             );

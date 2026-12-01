@@ -159,7 +159,7 @@ pub struct Oracle {
     /// (`OracleOptions::ladder_resume`); `None` after a ladder that found none.
     last_success: Option<ActiveScalar>,
     /// Whether any stall ladder of this solve has found a direction
-    /// (`OracleOptions::lsq_stop_after_success`).
+    /// (`OracleOptions::lsq_stop_first`).
     any_success: bool,
 }
 
@@ -688,10 +688,13 @@ impl Oracle {
         let plan = RunPlan {
             passes,
             log_every: if logging { LOG_SAMPLE_EVERY } else { 0 },
-            stop: opts
-                .lsq_stop
-                .filter(|_| self.any_success || !opts.lsq_stop_after_success)
-                .map(|(p, tau)| (u64::from(p), tau.to_f64())),
+            stop: opts.lsq_stop.map(|(p, tau)| {
+                let tau = match opts.lsq_stop_first {
+                    Some(first) if !self.any_success => first,
+                    _ => tau,
+                };
+                (u64::from(p), tau.to_f64())
+            }),
             trend: opts.lsq_extend.is_some(),
         };
         let run = {
