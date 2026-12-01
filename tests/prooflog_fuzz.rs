@@ -770,3 +770,52 @@ fn decompose_between_solves() {
     );
     assert_eq!(failures, 0);
 }
+
+/// A run that records its derivations for the proof follows the same
+/// trajectory as one that does not: proof-only work is not charged
+/// (docs/VERIPB.md). Under `--cut-minimize step`, each clause step's proof
+/// record was charged the reason row's length, so a proof run stopped at a
+/// different bound (2026-12-01, MaxSATQueriesinInterpretableClassifiers
+/// heart_train_1_CNF_3_5 under `--learn-lsq --cut-minimize step`: 12.88 without
+/// a proof, 20.82 with one).
+#[test]
+fn recording_derivations_charges_no_ticks() {
+    use vac_lp::cuts::{ClauseMinimization, CutMode};
+    let solve = |obj: &[i64], rows: &[Constraint], record: bool, literals: bool| {
+        let mut s = Solver::with_budget(20_000_000);
+        let x: Vec<_> = obj.iter().map(|&c| s.add_variable(c).unwrap()).collect();
+        for (t, b, eq) in rows {
+            let t: Vec<_> = t.iter().map(|&(j, a)| (x[j], a)).collect();
+            s.add_constraint(&t, *b, *eq).unwrap();
+        }
+        s.set_cut_mode(CutMode::Always);
+        s.set_cut_minimize(ClauseMinimization::Step);
+        s.set_slack_literals(literals);
+        s.set_collect_certificate(record);
+        let result = s.solve();
+        (
+            result,
+            s.lower_bound(),
+            s.ticks_elapsed(),
+            s.stats().learned_rows,
+        )
+    };
+    let mut rng = Rng(20261201);
+    let mut learned = 0;
+    for idx in 0..400 {
+        let nv = rng.range(6, 12) as usize;
+        let obj: Vec<i64> = (0..nv).map(|_| rng.range(-2, 9)).collect();
+        let rows: Vec<Constraint> = (0..rng.range(4, 10))
+            .map(|_| gen_row(&mut rng, nv))
+            .collect();
+        let literals = idx % 2 == 1;
+        let plain = solve(&obj, &rows, false, literals);
+        let recorded = solve(&obj, &rows, true, literals);
+        assert_eq!(plain, recorded, "instance {idx}: recording changed the run");
+        learned += plain.3;
+    }
+    assert!(
+        learned > 0,
+        "the instances must learn rows to test anything"
+    );
+}

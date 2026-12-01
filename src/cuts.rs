@@ -5188,7 +5188,7 @@ fn remove_through_rows(
                     m.recheck.insert(k.0 as usize);
                 }
                 if ctx.record {
-                    steps.push(clause_step(ctx, e, side < 0, l, times, &m.in_reason, read));
+                    steps.push(clause_step(ctx, e, side < 0, l, times, &m.in_reason));
                 }
                 m.removed += 1;
                 any = true;
@@ -5209,12 +5209,12 @@ fn clause_step(
     l: VarId,
     times: i128,
     in_reason: &StampSet<u32>,
-    read: &mut u64,
 ) -> DerivationStep<CutRow> {
+    // Proof-only work: not charged (docs/VERIPB.md, "Keep proof-only work off
+    // normal runs"), so a run with proof logging follows the same trajectory.
     let side: i128 = if le_side { -1 } else { 1 };
     let mut step = DerivationStep::of_row(CutRow::Row(e), le_side, times as i64);
     let mut b = side * i128::from(ctx.matrix.rhs(e));
-    *read += ctx.matrix.row_len(e) as u64;
     for (k, a) in ctx.matrix.row(e) {
         let d = side * i128::from(a);
         if d < 0 {
@@ -5366,7 +5366,7 @@ fn minimize_with(
         buf.add_reason(times, 1)?;
         debug_assert_eq!(buf.coeff[l.0 as usize], 0, "the literal must cancel");
         if ctx.record {
-            steps.push(clause_step(ctx, e, le_side, l, times, &m.in_reason, read));
+            steps.push(clause_step(ctx, e, le_side, l, times, &m.in_reason));
         }
     }
     Some(true)
