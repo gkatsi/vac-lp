@@ -41,7 +41,7 @@ jobs:
 
   fmt:
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: rustup component add rustfmt
@@ -50,7 +50,7 @@ jobs:
   # Default features = dyadic backend; benches are linted by clippy-rational.
   clippy:
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
@@ -68,7 +68,7 @@ jobs:
   # Exact `Ratio<i64>` reference (oracle) backend, including benches.
   clippy-rational:
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
@@ -90,7 +90,7 @@ jobs:
   test:
     needs: [fmt, clippy, clippy-rational]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
@@ -120,7 +120,7 @@ jobs:
   test-rational:
     needs: [fmt, clippy, clippy-rational]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
@@ -153,7 +153,7 @@ jobs:
   binary-smoke:
     needs: [fmt, clippy, clippy-rational]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
@@ -185,7 +185,7 @@ jobs:
   bench-build:
     needs: [test, test-rational, binary-smoke]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
@@ -204,7 +204,7 @@ jobs:
   regression:
     needs: [bench-build]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       # git-lfs must be in the container before checkout can pull LFS objects.
       - run: apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
@@ -217,7 +217,7 @@ jobs:
   regression-rational:
     needs: [bench-build]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - run: apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
       - uses: actions/checkout@v5
@@ -229,7 +229,7 @@ jobs:
   dyadic-soundness:
     needs: [bench-build]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - uses: actions/checkout@v5
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
@@ -239,7 +239,7 @@ jobs:
   oracle:
     needs: [bench-build]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       # git-lfs must be in the container before checkout can pull LFS objects.
       - run: apt-get update -qq && apt-get install -y -qq g++ cmake git-lfs xz-utils libboost-dev
@@ -273,7 +273,7 @@ jobs:
   oracle-lsq:
     needs: [bench-build]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     steps:
       - run: apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
       - uses: actions/checkout@v5
@@ -304,7 +304,7 @@ jobs:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.soak)
     needs: [regression, regression-rational, dyadic-soundness]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     timeout-minutes: 60
     env:
       FUZZ_SECONDS: ${{ vars.FUZZ_SECONDS || '2400' }}
@@ -345,7 +345,7 @@ jobs:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.soak)
     needs: [regression, regression-rational, dyadic-soundness]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     timeout-minutes: 60
     env:
       RANDOM_DEBUG_SECONDS: ${{ vars.RANDOM_DEBUG_SECONDS || '2400' }}
@@ -377,7 +377,7 @@ jobs:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.soak)
     needs: [regression, regression-rational, dyadic-soundness]
     runs-on: ubuntu-latest
-    container: rust:1.98.0
+    container: rust:1.100.1
     timeout-minutes: 40
     env:
       RANDOM_DEBUG_SECONDS: ${{ vars.RANDOM_DEBUG_TABLES_SECONDS || '1200' }}

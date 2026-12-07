@@ -3611,8 +3611,7 @@ mod tests {
 
                 // Pass: values removed before the masks are built.
                 let mut later = Vec::new();
-                for r in 0..s.num_rows() {
-                    let x = s.links.row_value_var[r];
+                for &x in s.links.row_value_var.iter().take(s.num_rows()) {
                     if trail.value(x).is_none() && rng.chance(50) {
                         if rng.chance(80) {
                             trail.push_virtual(x, false);

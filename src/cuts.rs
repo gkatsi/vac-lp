@@ -5055,8 +5055,7 @@ fn remove_through_rows(
     let changed = through_changed < m.at_weight;
     if !changed && !every {
         *read += buf.dirty.len() as u64;
-        for i in 0..buf.dirty.len() {
-            let k = buf.dirty[i];
+        for &k in &buf.dirty {
             if !ctx.is_new(k) && m.statused.contains(k.0 as usize) {
                 let s = m.status[k.0 as usize];
                 if s == STATUS_POSITIVE_AT_DEGREE || s == STATUS_NEGATIVE_AT_DEGREE {
