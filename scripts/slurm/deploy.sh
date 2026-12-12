@@ -15,7 +15,12 @@
 #   instances/      NNNNN-<basename>, one per line of instances.tsv
 #   instances.tsv   index <TAB> uploaded path <TAB> original local path
 #   slurm/          job.sbatch, logs/
-#   outputs/NNNNN-<basename>/   whatever the runner writes, plus run.log
+#   packed/NNNNN-<basename>.tar the instance's output directory, packed when
+#                   it finishes (the default): the runner writes to node-local
+#                   scratch, and the run leaves one file per instance on the
+#                   cluster's filesystem; the uploaded instance is deleted
+#   outputs/NNNNN-<basename>/   with --no-pack: whatever the runner writes,
+#                   plus run.log and done, in place
 #   deploy.txt      the deploy command, commit, vac-lp --version
 #   working-tree.diff           when the tree was dirty
 set -Eeuo pipefail
@@ -47,6 +52,7 @@ bundle_libs=0                 # copy non-libc shared libs of tools into bin/lib
 build_vaclp=1                 # build and upload a static vac-lp
 runner_env=()                 # NAME=VALUE pairs exported to the runner
 dry_run=0
+pack=1                        # pack each finished instance into one file
 
 config_vars=(remote remote_dir_base job_name partition account qos constraint cpus_per_task
   slurm_mem mem_limit_mb time_limit_seconds slurm_time instances_per_task
@@ -88,6 +94,8 @@ Payload:
   --bundle-libs                also upload the tools' shared libraries
                                (except glibc's) into bin/lib
   --no-vaclp                   do not build/upload vac-lp
+  --no-pack                    leave outputs/<instance>/ in place on the
+                               cluster instead of one packed/<instance>.tar
   --env NAME=VALUE             export to the runner (repeatable)
 
 Other:
@@ -138,6 +146,7 @@ while (($#)); do
     --tool) tools+=("$2"); shift ;;
     --bundle-libs) bundle_libs=1 ;;
     --no-vaclp) build_vaclp=0 ;;
+    --no-pack) pack=0 ;;
     --env) runner_env+=("$2"); shift ;;
     --dry-run) dry_run=1 ;;
     -h | --help) usage; exit 0 ;;
@@ -249,6 +258,7 @@ array="1-$tasks"
   for e in "${runner_env[@]}"; do printf 'export %q=%q\n' "${e%%=*}" "${e#*=}"; done
   printf 'per_task=%d\n' "$instances_per_task"
   printf 'rs=%q\n' "$rs_path"
+  printf 'pack=%d\n' "$pack"
   cat <<'EOS'
 cd "$RUN_DIR"
 first=$(( (SLURM_ARRAY_TASK_ID - 1) * per_task + 1 ))
@@ -258,7 +268,13 @@ while IFS= read -r inst; do
   base="$(basename "$inst")"
   out="$RUN_DIR/outputs/$base"
   # A finished instance is skipped, so a resubmitted array resumes.
-  [[ -f "$out/done" ]] && continue
+  [[ -f "$out/done" || -f "$RUN_DIR/packed/$base.tar" ]] && continue
+  if ((pack)); then
+    # Node-local scratch: the shared filesystem serves small files slowly
+    # and caps their number.
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/out.XXXXXX")
+    out="$scratch/$base"
+  fi
   rm -rf "$out"; mkdir -p "$out"
   start=$(date +%s%N)
   if [[ -n "$rs" ]]; then
@@ -274,6 +290,16 @@ while IFS= read -r inst; do
   printf 'status=%d\nwall=%s\nhost=%s\njob=%s_%s\n' "$status" \
     "$(awk -v a="$start" -v b="$(date +%s%N)" 'BEGIN{printf "%.3f", (b-a)/1e9}')" "$(hostname)" \
     "$SLURM_ARRAY_JOB_ID" "$SLURM_ARRAY_TASK_ID" >"$out/done"
+  if ((pack)); then
+    # Written under a temporary name and renamed, so that a packed/*.tar is
+    # always complete.
+    mkdir -p "$RUN_DIR/packed"
+    if tar -C "$scratch" -cf "$RUN_DIR/packed/.$base.tar.part" "$base" &&
+      mv "$RUN_DIR/packed/.$base.tar.part" "$RUN_DIR/packed/$base.tar"; then
+      rm -f "$RUN_DIR/$inst"
+    fi
+    rm -rf "$scratch"
+  fi
 done
 EOS
 } >"$stage/slurm/job.sbatch"

@@ -49,4 +49,16 @@ Clusters cap the number of files as well as space, and a full quota makes the
 next job's writes fail in its first minute. So a runner writes a few files per
 instance, not one per configuration: `vac-grid.sh` appends every
 configuration's JSON to a single `results.tsv`.
+By default the job writes each instance's outputs to node-local scratch and,
+when it finishes, packs them into one `packed/<instance>.tar` on the shared
+filesystem and deletes the uploaded instance (`deploy.sh --no-pack` writes
+`outputs/<instance>/` in place instead). `fetch.sh` unpacks the tars into
+`outputs/`, so the local layout is the same either way. Packing matters twice:
+a shared filesystem serves small files slowly (tens of milliseconds each, so a
+fetch of tens of thousands of files takes an hour), and a corpus-sized array
+of several-file instances can fill a file quota on its own.
+`fetch.sh --prune` (and `wait.sh --prune`, which passes it on every poll)
+deletes on the cluster each finished instance once it is home, so a long run
+holds only its pending instances. Run several large arrays at once only under
+`wait.sh --prune`.
 
