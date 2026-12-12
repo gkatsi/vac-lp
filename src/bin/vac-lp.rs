@@ -97,7 +97,7 @@
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
-//!   --step-rule <R>        near (default), interior, first or random: where a step stops
+//!   --step-rule <R>        near (default), interior, first, far or random: where a step stops
 //!   --step-random-power <N> Lean of the random rule toward the optimum (default 2)
 //!   --write-lp <path>      Write the model being solved in .lp format, then solve
 //!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
@@ -1074,8 +1074,11 @@ fn main() {
                     Some("interior-directions") => vac_lp::ept::StepRule::InteriorDirections,
                     Some("interior-rows") => vac_lp::ept::StepRule::InteriorRows,
                     Some("random") => vac_lp::ept::StepRule::Random,
+                    Some("far") => vac_lp::ept::StepRule::Far,
                     _ => {
-                        eprintln!("error: --step-rule requires near, interior, first or random");
+                        eprintln!(
+                            "error: --step-rule requires near, interior, first, far or random"
+                        );
                         process::exit(1);
                     }
                 };
@@ -1679,6 +1682,7 @@ fn main() {
             );
             eprintln!("                        interior: the midpoint of a bounded flat optimum;");
             eprintln!("                        first: the first breakpoint of a direction;");
+            eprintln!("                        far: the far end of a bounded flat optimum;");
             eprintln!(
                 "                        random: a draw between the first breakpoint and the"
             );

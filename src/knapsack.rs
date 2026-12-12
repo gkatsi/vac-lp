@@ -446,12 +446,18 @@ fn solve_positive_knapsack(
     // gives its midpoint instead, rounded the same way: the same gain, with
     // the row's multiplier off the end at which a neighbouring row's reduced
     // cost runs out.
+    // Under the far rule, the far end itself.
     let interior = crate::ept::step_rule().interior_rows();
+    let far_rule = crate::ept::step_rule().far_rows();
     // The magnitude of the step to the interval `[near, far]` on one side of
     // zero, both ends given as magnitudes.
     let step = |near: Price, far: End| {
         let at_near = near.floor_value().unwrap_or(zero);
         match far {
+            End::At(far) if far_rule => far
+                .floor_value()
+                .filter(|&m| m > at_near)
+                .unwrap_or(at_near),
             End::At(far) if interior => near
                 .midpoint(&far)
                 .and_then(floor_rational)
@@ -1242,9 +1248,13 @@ mod selection_tests {
                 assert!(forced.is_empty(), "{ctx}: infeasible row forces");
                 continue;
             };
-            // Under the interior rule, the midpoint of a bounded interval.
+            // Under the interior rule, the midpoint of a bounded interval;
+            // under the far rule, its far end.
             let interior = crate::ept::step_rule().interior_rows();
+            let far_rule = crate::ept::step_rule().far_rows();
             let want = match (lo, hi) {
+                (Some(l), Some(h)) if l > r(0) && far_rule => h,
+                (Some(l), Some(h)) if h < r(0) && far_rule => l,
                 (Some(l), Some(h)) if l > r(0) && interior => (l + h) / r(2),
                 (Some(l), _) if l > r(0) => l,
                 (Some(l), Some(h)) if h < r(0) && interior => (l + h) / r(2),

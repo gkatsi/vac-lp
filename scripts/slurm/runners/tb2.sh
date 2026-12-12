@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # toulbar2 (uploaded with --tool) on a weighted CSP: its bound at the root and
 # the best bounds its search reaches. One line in OUTDIR/results.tsv:
-# "tb2\t<exit status>\t<wall s>\t<JSON>"; the JSON holds the root bounds
+# "<id>\t<exit status>\t<wall s>\t<JSON>"; the JSON holds the root bounds
 # ("Initial lower and upper bounds", after preprocessing), the final dual and
 # primal bounds (equal when it proves an optimum), whether it did, and its own
 # times. toulbar2 prints bounds in the instance's cost units, so with -C they
 # are the scaled bounds divided back. Its output, less the per-solution lines,
-# is kept in OUTDIR/tb2.log.xz.
+# is kept in OUTDIR/<id>.log.xz.
 #   runner.sh INSTANCE OUTDIR      (BIN_DIR, TIME_LIMIT from deploy.sh)
 # TB2_FLAGS (default "-A -C=1000000"; a bare -A is VAC in preprocessing and
 # at the root) and TB2_LIMIT, CPU seconds (default 3600); give deploy.sh
-# --time-limit a few minutes above TB2_LIMIT.
+# --time-limit a few minutes above TB2_LIMIT. TB2_ID (default tb2) names the
+# run, in results.tsv and the log, so that runs with other flags can share
+# OUTDIR.
 #
 # An LP (.lp, .lp.xz) is first written out as a weighted CSP by toulbar2's own
 # reader (-z), which posts each linear row as a knapsack constraint, because
@@ -22,7 +24,8 @@ set -uo pipefail
 inst="$1" out="$2"
 limit=${TB2_LIMIT:-3600}
 read -r -a flags <<<"${TB2_FLAGS:--A -C=1000000}"
-grep -q '^tb2	' "$out/results.tsv" 2>/dev/null && exit 0
+id=${TB2_ID:-tb2}
+grep -q "^$id	" "$out/results.tsv" 2>/dev/null && exit 0
 work=$(mktemp -d "${TMPDIR:-/tmp}/tb2.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 now() { date +%s.%N; }
@@ -73,5 +76,5 @@ json=$(awk '
       st, (rlb == "" ? "null" : rlb), (rub == "" ? "null" : rub), (lb == "" ? "null" : lb),
       (ub == "" ? "null" : ub), (pre == "" ? "null" : pre), (time == "" ? "null" : time) }' "$work/tb2.txt")
 json="${json%\}},\"convert_secs\":$convert}"
-printf 'tb2\t%s\t%s\t%s\n' "$status" "$wall" "$json" >>"$out/results.tsv"
-grep -v -e '^New solution:' -e '^Optimality gap:' "$work/tb2.txt" | xz >"$out/tb2.log.xz"
+printf '%s\t%s\t%s\t%s\n' "$id" "$status" "$wall" "$json" >>"$out/results.tsv"
+grep -v -e '^New solution:' -e '^Optimality gap:' "$work/tb2.txt" | xz >"$out/$id.log.xz"

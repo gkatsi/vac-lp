@@ -422,7 +422,7 @@ fn sweep_window(
                 let tie_after = run
                     .get(pos + 1)
                     .is_some_and(|&(_, _, j)| breakpoints[j as usize].0 == k_t);
-                if step_rule().interior_directions() && slope.is_zero() && !tie_after {
+                if step_rule().flat_directions() && slope.is_zero() && !tie_after {
                     return Ok(SweepEnd::Flat(k_t, None));
                 }
                 return Ok(SweepEnd::Step(k_t));
@@ -1161,6 +1161,12 @@ pub enum StepRule {
     /// step rules and perturbation on WCSP": retained as an option, off by
     /// default.
     Random,
+    /// The far end of a bounded flat optimum, along a direction and for a
+    /// row in F∅IC, else as `Near`: the largest step that attains the best
+    /// gain.
+    ///
+    /// *Experimental*: `--step-rule far`, for the step-rule ablation.
+    Far,
 }
 
 static STEP_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -1175,6 +1181,7 @@ pub fn set_step_rule(rule: StepRule) {
         StepRule::InteriorDirections => 3,
         StepRule::InteriorRows => 4,
         StepRule::Random => 5,
+        StepRule::Far => 6,
     };
     STEP_RULE.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1187,6 +1194,7 @@ pub fn step_rule() -> StepRule {
         3 => StepRule::InteriorDirections,
         4 => StepRule::InteriorRows,
         5 => StepRule::Random,
+        6 => StepRule::Far,
         _ => StepRule::Near,
     }
 }
@@ -1195,6 +1203,17 @@ impl StepRule {
     /// Whether a flat optimum along a direction is stepped to its midpoint.
     pub fn interior_directions(self) -> bool {
         matches!(self, StepRule::Interior | StepRule::InteriorDirections)
+    }
+
+    /// Whether the sweep along a direction looks for the far end of a flat
+    /// optimum: to step to its midpoint or to the far end itself.
+    pub fn flat_directions(self) -> bool {
+        self.interior_directions() || self == StepRule::Far
+    }
+
+    /// Whether a flat optimum of a row's dual is stepped to its far end.
+    pub fn far_rows(self) -> bool {
+        self == StepRule::Far
     }
 
     /// Whether a flat optimum of a row's dual is stepped to its midpoint.
@@ -1635,7 +1654,7 @@ pub(crate) fn structural_step(
     if !slope.is_positive() {
         let later = hard_cap.is_some() || sweep.breakpoints.iter().any(|&(k, _)| k > first);
         crate::flat_probe::count(flat_class(slope, later));
-        if (rule.interior_directions() || rule == StepRule::Random) && slope.is_zero() {
+        if (rule.flat_directions() || rule == StepRule::Random) && slope.is_zero() {
             let end = flat_end(first, &sweep.breakpoints, hard_cap, ticks);
             return if rule == StepRule::Random {
                 random_range(first, end)
@@ -1766,6 +1785,13 @@ fn representable_step(
             Some(k) => EptStepResult::Step(k),
             None => EptStepResult::Discard,
         },
+        // Under `Far`, the far end, or the low end when it cannot be formed.
+        SweepEnd::Flat(lo, Some(hi)) if step_rule() == StepRule::Far => {
+            match step_below(hi).or_else(|| step_below(lo)) {
+                Some(k) => EptStepResult::Step(k),
+                None => EptStepResult::Discard,
+            }
+        }
         // The midpoint, or the low end when it cannot be formed: every point
         // of the interval attains the same gain.
         SweepEnd::Flat(lo, Some(hi)) => match step_below(lo) {
