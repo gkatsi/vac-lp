@@ -287,9 +287,18 @@ while IFS= read -r inst; do
       >"$out/run.log" 2>&1
   fi
   status=$?
+  # runsolver exits 0 when it kills the runner at its memory or time limit:
+  # record that as a failure (137, as for SIGKILL) with the limit that was hit.
+  limit_hit=""
+  if [[ -n "$rs" && -f "$out/runsolver.vars" ]]; then
+    grep -q '^MEMOUT=true' "$out/runsolver.vars" && limit_hit=memory
+    grep -q '^TIMEOUT=true' "$out/runsolver.vars" && limit_hit=time
+  fi
+  [[ -n $limit_hit && $status == 0 ]] && status=137
   printf 'status=%d\nwall=%s\nhost=%s\njob=%s_%s\n' "$status" \
     "$(awk -v a="$start" -v b="$(date +%s%N)" 'BEGIN{printf "%.3f", (b-a)/1e9}')" "$(hostname)" \
     "$SLURM_ARRAY_JOB_ID" "$SLURM_ARRAY_TASK_ID" >"$out/done"
+  [[ -z $limit_hit ]] || printf 'limit=%s\n' "$limit_hit" >>"$out/done"
   if ((pack)); then
     # Written under a temporary name and renamed, so that a packed/*.tar is
     # always complete.
