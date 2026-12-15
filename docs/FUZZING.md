@@ -445,6 +445,22 @@ they already contain replays as recorded, with the proof as the only oracle.
 
 No other unchecked VeriPB axioms are accepted.
 
+**Streamed proofs.** The main run stores its certificate and writes a proof
+after every solve (`write_prooflog`). The CLI streams instead
+(`stream_proof` … `finish_proof`), writing each step as the solver takes it,
+so every program also runs a second time that way (`StreamRun` in
+`execute.rs`), configured as the CLI is: `SetCollectCertificate` is skipped.
+A stream is one proof of the formula as it stood when it started, so it starts
+at the first solve and ends before the first model edit after it, or at the end
+of the program; solves and setting changes in between, upper bounds included,
+are in the one proof. At every streamed solve the run must observe what the
+main run observed (result, bound, fixed literals, ticks; not the fixing events,
+which export the stored certificate), else `StreamDiverged`. The finished
+proof is checked like the main run's; a rejection is `StreamedProofRejected`,
+and an emission failure keeps its usual class with "streamed proof" in the
+message. The campaign summary counts the streamed proofs and the solves they
+covered.
+
 ### 5.3 Exact pure-LP dual oracle
 
 For a pure-LP solve, VeriPB certifies only the rounded integer statement

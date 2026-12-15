@@ -313,6 +313,9 @@ struct Campaign {
     programs: u64,
     checkpoints: usize,
     proofs: usize,
+    /// Streamed proofs checked, and the solves they covered.
+    streamed_proofs: usize,
+    streamed_solves: usize,
     failures: u64,
     /// Programs whose caller-visible observations the FFI interface reproduced.
     ffi_matched: u64,
@@ -432,6 +435,10 @@ impl Campaign {
             Ok(report) => {
                 self.checkpoints += report.checkpoints.len();
                 self.proofs += report.proofs();
+                if report.streamed_solves > 0 {
+                    self.streamed_proofs += 1;
+                    self.streamed_solves += report.streamed_solves;
+                }
                 for failure in &report.tolerated {
                     *self.tolerated.entry(failure.fingerprint()).or_default() += 1;
                 }
@@ -651,8 +658,14 @@ impl Campaign {
         }
         println!(
             "completed {} run(s) over {} program(s), checked {} solve checkpoint(s) \
-             and {} proof(s), found {} failure(s)",
-            runs, self.programs, self.checkpoints, self.proofs, self.failures
+             and {} proof(s), {} streamed proof(s) over {} solve(s), found {} failure(s)",
+            runs,
+            self.programs,
+            self.checkpoints,
+            self.proofs,
+            self.streamed_proofs,
+            self.streamed_solves,
+            self.failures
         );
     }
 }

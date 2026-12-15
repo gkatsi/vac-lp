@@ -40,6 +40,9 @@ pub struct ExecutionReport {
     /// Failures whose classification the caller asked to tolerate. Execution
     /// continued past them so later actions still reach the other oracles.
     pub tolerated: Vec<ExecutionFailure>,
+    /// How many solves the checked streamed proof certified, 0 for none (see
+    /// [`StreamRun`]).
+    pub streamed_solves: usize,
 }
 
 impl ExecutionReport {
@@ -202,6 +205,7 @@ pub fn execute_in_memory(
     let RunOutput {
         checkpoints,
         tolerated,
+        streamed_solves,
     } = catch_panics(|| run_actions(program, budget, config, &mut completed))??;
 
     Ok(ExecutionReport {
@@ -209,6 +213,7 @@ pub fn execute_in_memory(
             .expect("executor preserves the trace header and record schema"),
         checkpoints,
         tolerated,
+        streamed_solves,
     })
 }
 
@@ -294,6 +299,7 @@ fn record_json(record: &TraceRecord) -> String {
 struct RunOutput {
     checkpoints: Vec<SolveCheckpoint>,
     tolerated: Vec<ExecutionFailure>,
+    streamed_solves: usize,
 }
 
 /// Drive the solver through the program, stopping at the first failure that
@@ -325,6 +331,10 @@ fn run_actions(
     // observation can be checked against it. Any other action retires it: an
     // observation describes the solve immediately before it, not the last one.
     let mut observed = None;
+    // The same program run again with its proof streamed, as the CLI writes
+    // it; see [`StreamRun`].
+    let mut streamed = config.proof.then(|| StreamRun::new(budget));
+    let mut streamed_solves = 0;
 
     for (action_index, action) in program.actions().iter().enumerate() {
         let action_index = action_index + 1;
@@ -399,6 +409,24 @@ fn run_actions(
         };
         completed.push(action.clone());
 
+        if let Some(run) = streamed.as_mut() {
+            match run.step(action, action_index, &solver, solve_result, &model) {
+                Ok(None) => {}
+                Ok(Some(solves)) => {
+                    streamed_solves = solves;
+                    streamed = None;
+                }
+                Err(failure) => {
+                    streamed = None;
+                    if config.tolerates(failure.kind) {
+                        tolerated.push(failure);
+                    } else {
+                        return Err(failure);
+                    }
+                }
+            }
+        }
+
         if let Some(result) = solve_result {
             let observation = observation(&solver, result);
             match check_solve(
@@ -459,10 +487,186 @@ fn run_actions(
         }
     }
 
+    if let Some(mut run) = streamed {
+        let end = program.actions().len();
+        match run.finish(end) {
+            Ok(solves) => streamed_solves = solves,
+            Err(failure) if config.tolerates(failure.kind) => tolerated.push(failure),
+            Err(failure) => return Err(failure),
+        }
+    }
+
     Ok(RunOutput {
         checkpoints,
         tolerated,
+        streamed_solves,
     })
+}
+
+/// A shared buffer the solver writes the streamed proof into, read back after
+/// the solver has let go of it.
+#[derive(Clone, Default)]
+struct SharedBuffer(std::rc::Rc<RefCell<Vec<u8>>>);
+
+impl std::io::Write for SharedBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The program run a second time with its proof streamed
+/// ([`Solver::stream_proof`]), the way the CLI writes proofs, beside the main
+/// run that stores its certificate and writes a proof after every solve.
+///
+/// A stream is one proof, of the formula as it stood when it started, so it
+/// starts at the first solve and ends before the first model edit after it (or
+/// at the end of the program); solves and setting changes in between, upper
+/// bounds included, are in it. The streamed run must observe at every solve
+/// exactly what the main run observed, ticks included: neither way of logging
+/// may change the solve. Its proof is then checked like the main run's.
+struct StreamRun {
+    solver: Solver,
+    constraint_aliases: HashMap<String, ConstraintId>,
+    public_constraint_ids: Vec<ConstraintId>,
+    opb: Vec<u8>,
+    pbp: SharedBuffer,
+    started: bool,
+    /// The solves streamed so far.
+    solves: usize,
+    /// What the last streamed solve must conclude, and its action index.
+    last_solve: Option<(ExpectedConclusion, usize)>,
+}
+
+impl StreamRun {
+    fn new(budget: u64) -> Self {
+        Self {
+            solver: Solver::with_budget(budget),
+            constraint_aliases: HashMap::new(),
+            public_constraint_ids: Vec::new(),
+            opb: Vec::new(),
+            pbp: SharedBuffer::default(),
+            started: false,
+            solves: 0,
+            last_solve: None,
+        }
+    }
+
+    /// Whether `action` changes the model, which ends a stream.
+    fn edits_model(action: &TraceRecord) -> bool {
+        matches!(
+            action,
+            TraceRecord::AddVariable { .. }
+                | TraceRecord::AddConstraint { .. }
+                | TraceRecord::ModifyConstraint { .. }
+                | TraceRecord::DecomposeSlack { .. }
+                | TraceRecord::DeclareTableGroup { .. }
+        )
+    }
+
+    /// Replay one action the main run accepted. `Ok(Some(n))` ends the
+    /// stream: its proof of `n` solves has been checked, and the rest of the
+    /// program is not in it.
+    fn step(
+        &mut self,
+        action: &TraceRecord,
+        action_index: usize,
+        main: &Solver,
+        main_result: Option<SolveResult>,
+        model: &ModelState,
+    ) -> Result<Option<usize>, ExecutionFailure> {
+        if self.started && Self::edits_model(action) {
+            return self.finish(action_index).map(Some);
+        }
+        // The streamed run is configured as the CLI is: no stored certificate.
+        if matches!(action, TraceRecord::SetCollectCertificate { .. }) {
+            return Ok(None);
+        }
+        let diverged =
+            |message: String| ExecutionFailure::new(action_index, "StreamDiverged", message);
+        if matches!(action, TraceRecord::Solve) && !self.started {
+            self.solver
+                .stream_proof(&mut self.opb, Box::new(self.pbp.clone()))
+                .map_err(|error| diverged(format!("the stream did not start: {error}")))?;
+            self.started = true;
+        }
+        let result = apply_solver_action(
+            &mut self.solver,
+            action,
+            action_index,
+            &mut self.constraint_aliases,
+            &mut self.public_constraint_ids,
+        )
+        .map_err(|failure| {
+            diverged(format!(
+                "the streamed run refused an action the main run accepted: {failure}"
+            ))
+        })?;
+        if let (Some(result), Some(main_result)) = (result, main_result) {
+            // The fixing events and their unit rows are an export of the
+            // stored certificate, which this run does not collect; the rest
+            // must agree.
+            let without_events = |mut record: TraceRecord| {
+                if let TraceRecord::ObserveSolve { events, .. } = &mut record {
+                    events.clear();
+                }
+                record_json(&record)
+            };
+            let (got, want) = (
+                without_events(observation(&self.solver, result)),
+                without_events(observation(main, main_result)),
+            );
+            if got != want {
+                return Err(diverged(format!(
+                    "streaming the proof changed the solve: {got} where the main run saw {want}"
+                )));
+            }
+            let expected = ExpectedConclusion::of(
+                result == SolveResult::Infeasible,
+                &self.solver.lower_bound(),
+                model,
+            );
+            self.last_solve = Some((expected, action_index));
+            self.solves += 1;
+        }
+        Ok(None)
+    }
+
+    /// End the stream and check its proof of the last solve; returns how
+    /// many solves it covers.
+    #[cfg(feature = "checker")]
+    fn finish(&mut self, action_index: usize) -> Result<usize, ExecutionFailure> {
+        let Some((expected, solve_index)) = self.last_solve.take() else {
+            return Ok(0);
+        };
+        let summary = self.solver.finish_proof().map_err(|error| {
+            ExecutionFailure::new(
+                action_index,
+                proof_error_kind(&error),
+                format!("streamed proof of the solve at action {solve_index}: {error}"),
+            )
+        })?;
+        let pbp = self.pbp.0.borrow();
+        match verify_proof(&self.opb, &pbp, &summary, &expected) {
+            ProofCheck::Verified { .. } => Ok(self.solves),
+            ProofCheck::Rejected { output } => Err(ExecutionFailure::new(
+                action_index,
+                "StreamedProofRejected",
+                format!("streamed proof of the solve at action {solve_index}: {output}"),
+            )),
+        }
+    }
+
+    /// Without the linked checker no stream is run ([`ExecuteConfig::proof`]
+    /// is false).
+    #[cfg(not(feature = "checker"))]
+    fn finish(&mut self, _action_index: usize) -> Result<usize, ExecutionFailure> {
+        Ok(0)
+    }
 }
 
 /// Run the solver with panics captured, so an assertion failure or arithmetic
@@ -1423,6 +1627,10 @@ mod tests {
                 report.proofs(),
                 report.checkpoints.len(),
                 "every solve the program ran is certified"
+            );
+            assert!(
+                report.streamed_solves > 0,
+                "the streamed proof certified the first solve"
             );
             vac_lp::api_trace::replay_file(trace.path()).unwrap();
         }
