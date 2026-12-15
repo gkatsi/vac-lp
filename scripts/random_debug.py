@@ -24,7 +24,8 @@ tick budget (--ticks). A run fails when it
 
   - exits non-zero (a panic, a debug assertion, an overflow);
   - takes longer than --timeout seconds, which a run that charges its ticks
-    cannot do inside the budget, so a loop that charges none;
+    cannot do inside the budget, so a loop that charges none (a timeout under
+    VACLP_CHECK_EVERY_RUN in the first retry goes on to the second);
   - runs out of ticks on a feasible instance, again with ten times the
     budget, and again with SLOW_FACTOR (100) times the budget: a run that
     learns rows or takes steps without end;
@@ -274,6 +275,13 @@ def check(binary, flags, path, opt, ticks, timeout, env, retry=2):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
+        # The first retry keeps VACLP_CHECK_EVERY_RUN, which can make a long
+        # run a hundred times slower: a timeout there is the check's, so the
+        # last retry, without it, decides.
+        if retry == 1 and "VACLP_CHECK_EVERY_RUN" in env:
+            env = {k: v for k, v in env.items() if k != "VACLP_CHECK_EVERY_RUN"}
+            return check(binary, flags, path, opt, ticks * SLOW_FACTOR // CHECKED_FACTOR,
+                         timeout * 10, env, retry=0)
         return f"timeout after {timeout}s", "", None
     if p.returncode != 0:
         return f"exit {p.returncode}", p.stderr, None

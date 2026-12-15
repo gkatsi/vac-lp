@@ -849,6 +849,12 @@ impl RootClosureCache {
             // and advance `root_len` so the CA wall covers them too.
             let prev_root_len = self.root_len;
             let fixings_grew = rc_fixed.len() != self.rc_fixed_len;
+            // A row learned since the last pass is folded in only at the end
+            // of this one, so an unblocked row may not be in the working
+            // matrix yet. It joins the closure with the other new rows when
+            // the closure next grows (from `closure_rows`), so it is skipped
+            // here.
+            let folded_rows = self.folded_matrix.num_constraints();
             let conflict = extend_BC_closure(
                 &folded_problem,
                 rc,
@@ -858,7 +864,8 @@ impl RootClosureCache {
                 self.released_rows
                     .iter()
                     .chain(&self.unblocked_rows)
-                    .copied(),
+                    .copied()
+                    .filter(|c| (c.0 as usize) < folded_rows),
                 &mut self.root_trail,
                 &mut self.root_slack,
                 &mut self.queue,

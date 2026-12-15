@@ -5160,7 +5160,10 @@ fn remove_through_rows(
                     m.arena.push(k);
                 }
                 debug_assert!(sum > excess, "the row implies the literal");
-                let v = value(ctx, l)?;
+                // Its value where the resolvent reads it, as for the reason's
+                // literals: with implicit zeros a column can be 0 there and 1
+                // on the trail.
+                let v = buf.known(ctx, l)?;
                 let times = buf.coeff[l.0 as usize].abs();
                 buf.lits.clear();
                 buf.rslacks.clear();
