@@ -10,9 +10,28 @@
   single Farkas `pol` for an elementary-projection (LP) conflict, or the derived
   lower bound and a `rup` when the bound passes the objective's range.
 
-The public entry point is `Solver::write_prooflog`; the CLI exposes it through
-`--prooflog`, `--proof-opb`, and `--proof-pbp`. The proof emitter is implemented
-in `src/prooflog.rs` and `vac::emit_prooflog`.
+There are two ways to produce the proof, and both write the same steps:
+
+- **Streamed** (`Solver::stream_proof` before the first `solve()`,
+  `Solver::finish_proof` after the last; the CLI's `--prooflog`). The OPB and
+  the proof header are written when the stream starts, and each derivation is
+  written as the solver performs it: learned rows when they are learned,
+  bound-consistency units when the closure forces them, a fixing group when
+  the fixings are made, the cutoff when the upper bound changes. The solver
+  then drops what it has written: a learned row's derivation and a
+  proof-only intermediate's terms, and the logged closure literals. Peak
+  memory stays near an unlogged run's. A model edited while streaming breaks
+  the proof (`ProofLogError::ModelEditedWhileStreaming`).
+- **Stored** (`set_collect_certificate(true)`, then `Solver::write_prooflog`;
+  the CLI's `--proof-stored`). The solver keeps every fact and the whole proof
+  is written at the end. The API fuzzer uses it to write a proof after any
+  solve of a sequence.
+
+Both are implemented in `src/prooflog.rs` and `vac/prooflog_emit.rs`
+(`ProofStream`; `emit_prooflog` drives one over the stored facts). The streamed
+proof writes bound-consistency units in the order they were forced rather than
+grouped at the end, so its text can differ from the stored one; the bound and
+the steps that derive it are the same.
 
 Proof logging is a **checking and debugging facility, not an output consumers
 are expected to use**. It is public so the API fuzzer (`tools/api-fuzz`, see

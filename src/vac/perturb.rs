@@ -222,7 +222,7 @@ pub(super) fn perturb_dual(
                 true,
             ) {
                 moved += 1;
-                fix.cert.record(rc, matrix.num_constraints(), fix.list);
+                fix.cert.record(rc, matrix, fix.list);
             }
         }
     }
@@ -291,7 +291,7 @@ pub(super) fn perturb_random(
         ) {
             moved += 1;
             // Before the next row moves the dual: see `CertLog::record`.
-            fix.cert.record(rc, matrix.num_constraints(), fix.list);
+            fix.cert.record(rc, matrix, fix.list);
         }
         if checked_add_wide(start, -to_r(rc.delta_zero())).is_none_or(|loss| loss >= budget) {
             break;

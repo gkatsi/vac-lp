@@ -2248,3 +2248,135 @@ fn an_incumbent_is_extended_over_added_columns() {
         }
     }
 }
+
+/// A `Write` the test can read back after the solver has dropped its handle.
+#[derive(Clone, Default)]
+struct SharedBuf(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A random small model: `(objective, rows as (terms, rhs, equality), ub)`,
+/// with an upper bound near the optimum so reduced-cost fixing runs.
+type RandomModel = (Vec<i64>, Vec<(Vec<(usize, i64)>, i64, bool)>, i64);
+
+fn random_model(seed: u64) -> RandomModel {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = |lo: i64, hi: i64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        lo + (x % (hi - lo + 1) as u64) as i64
+    };
+    let nv = next(4, 10) as usize;
+    let obj: Vec<i64> = (0..nv).map(|_| next(-3, 8)).collect();
+    let mut rows = Vec::new();
+    for _ in 0..next(2, 7) {
+        let mut terms = Vec::new();
+        for j in 0..nv {
+            if next(0, 2) == 0 {
+                terms.push((j, [1, 1, 2, 3, -1][next(0, 4) as usize]));
+            }
+        }
+        let hi: i64 = terms.iter().map(|&(_, a)| a.max(0)).sum();
+        rows.push((terms, next(0, hi.max(1)), next(0, 6) == 0));
+    }
+    let ub = obj.iter().map(|&o| o.max(0)).sum::<i64>() / 2 + 1;
+    (obj, rows, ub)
+}
+
+fn random_solver(model: &RandomModel, mode: CutMode) -> Solver {
+    let (obj, rows, ub) = model;
+    let mut s = Solver::new();
+    let vars: Vec<_> = obj.iter().map(|&o| add_var(&mut s, o)).collect();
+    for (terms, rhs, equality) in rows {
+        let terms: Vec<_> = terms.iter().map(|&(j, a)| (vars[j], a)).collect();
+        if !terms.is_empty() {
+            s.add_constraint(&terms, *rhs, *equality).unwrap();
+        }
+    }
+    s.set_upper_bound(r(*ub));
+    s.set_cut_mode(mode);
+    s
+}
+
+/// A proof streamed during the solve is a proof of the same bound, by the
+/// same run, as one written from the stored certificate afterwards: the
+/// stream changes neither the ticks nor the bound, and the checker accepts
+/// both. It also refuses what the stored path refuses.
+#[test]
+fn streamed_proof_matches_the_stored_one() {
+    let mut checked = 0;
+    for seed in 1..=60u64 {
+        let model = random_model(seed);
+        let mode = [CutMode::Off, CutMode::Always, CutMode::Restart][seed as usize % 3];
+
+        let mut stored = random_solver(&model, mode);
+        stored.set_collect_certificate(true);
+        stored.solve();
+        let mut opb = Vec::new();
+        let mut pbp = Vec::new();
+        let stored_proof = stored.write_prooflog(&mut opb, &mut pbp);
+
+        let mut streamed = random_solver(&model, mode);
+        let mut streamed_opb = Vec::new();
+        let streamed_pbp = SharedBuf::default();
+        streamed
+            .stream_proof(&mut streamed_opb, Box::new(streamed_pbp.clone()))
+            .unwrap();
+        streamed.solve();
+        let streamed_proof = streamed.finish_proof();
+
+        assert_eq!(
+            stored.ticks_elapsed(),
+            streamed.ticks_elapsed(),
+            "seed {seed}"
+        );
+        assert_eq!(stored.lower_bound(), streamed.lower_bound(), "seed {seed}");
+        match (stored_proof, streamed_proof) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.lower_bound, b.lower_bound, "seed {seed}");
+                assert_eq!(a.infeasible, b.infeasible, "seed {seed}");
+                let opb = String::from_utf8(streamed_opb).unwrap();
+                let pbp = String::from_utf8(streamed_pbp.0.borrow().clone()).unwrap();
+                if let Some(verified) = run_veripb(&opb, &pbp) {
+                    assert!(verified, "seed {seed}: streamed proof rejected\n{pbp}");
+                    checked += 1;
+                }
+            }
+            (Err(_), Err(_)) => {}
+            (a, b) => panic!("seed {seed}: stored {a:?}, streamed {b:?}"),
+        }
+    }
+    eprintln!("{checked} streamed proofs checked");
+}
+
+/// The stream refuses a model edited after it started, and a second stream.
+#[test]
+fn streamed_proof_refuses_an_edited_model() {
+    let mut s = Solver::new();
+    let x = add_var(&mut s, 1);
+    s.add_constraint(&[(x, 1)], 1, false).unwrap();
+    let mut opb = Vec::new();
+    s.stream_proof(&mut opb, Box::new(SharedBuf::default()))
+        .unwrap();
+    assert!(matches!(
+        s.stream_proof(&mut opb, Box::new(SharedBuf::default())),
+        Err(ProofLogError::StreamAfterSolve)
+    ));
+    s.solve();
+    add_var(&mut s, 2);
+    s.solve();
+    assert!(matches!(
+        s.finish_proof(),
+        Err(ProofLogError::ModelEditedWhileStreaming)
+    ));
+    assert!(matches!(s.finish_proof(), Err(ProofLogError::NoStream)));
+}

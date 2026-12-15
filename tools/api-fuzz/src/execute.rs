@@ -869,6 +869,9 @@ fn proof_error_kind(error: &ProofLogError) -> &'static str {
         ProofLogError::CertificateNotCollected => "CertificateNotCollected",
         ProofLogError::InvalidModel => "InvalidModel",
         ProofLogError::ModelEditedSinceSolve => "ModelEditedSinceSolve",
+        ProofLogError::StreamAfterSolve => "StreamAfterSolve",
+        ProofLogError::NoStream => "NoStream",
+        ProofLogError::ModelEditedWhileStreaming => "ModelEditedWhileStreaming",
     }
 }
 

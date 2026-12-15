@@ -132,7 +132,7 @@ pub fn foic_with_stats(
             improved = true;
             // `rc` is a consistent dual here: this constraint's δ_∅/slacks are
             // committed and any fixings made inside used exactly these values.
-            cert.record(rc, matrix.num_constraints(), rc_fixed);
+            cert.record(rc, matrix, rc_fixed);
             // The caller stops as infeasible (`InfeasibilitySource::ObjectiveBox`).
             if exceeds_box(rc, objective_box) {
                 return;
@@ -187,7 +187,7 @@ pub fn foic_with_stats(
                     },
                     ticks,
                 );
-                cert.record(rc, matrix.num_constraints(), rc_fixed);
+                cert.record(rc, matrix, rc_fixed);
             }
             // Per-round verification over the complete certificate ledger.
             if verify_dual_each_iteration {
@@ -281,8 +281,7 @@ impl DualSteps<'_> {
         );
         if applied {
             self.applied += 1;
-            self.cert
-                .record(self.rc, self.matrix.num_constraints(), self.rc_fixed);
+            self.cert.record(self.rc, self.matrix, self.rc_fixed);
         }
         applied
     }

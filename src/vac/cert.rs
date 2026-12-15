@@ -4,6 +4,7 @@
 //! certificate verifier.
 
 use super::*;
+use crate::cuts::Placement;
 
 /// Reduced-cost-fixing certificate group: the consistent dual that justified one
 /// batch of rc-fixings.
@@ -118,6 +119,18 @@ pub struct CertLog {
     /// conflict (which terminates with a `rup` refutation) or a feasible solve.
     /// Populated only when `enabled`.
     farkas_ray: Option<Vec<Rational>>,
+    /// The proof being written as the solve goes, when the solver streams it
+    /// ([`crate::solver::Solver::stream_proof`]): each group is written at
+    /// its fixing site instead of (or, under verification, as well as) being
+    /// stored.
+    pub(super) stream: Option<Box<ProofStream<'static>>>,
+    /// How much of the solve's bound-consistency log and of its learned
+    /// constraints the stream has been given.
+    bc_streamed: usize,
+    learned_streamed: usize,
+    /// Whether the solver needs the learned constraints' derivations after
+    /// the stream has them (a proof tracer, or a stored certificate).
+    keep_derivations: bool,
 }
 
 impl CertLog {
@@ -133,7 +146,109 @@ impl CertLog {
             initial_prefix: recorded_len,
             bc_forced: Vec::new(),
             farkas_ray: None,
+            stream: None,
+            bc_streamed: 0,
+            learned_streamed: 0,
+            keep_derivations: true,
         }
+    }
+
+    /// Write the solve's facts to `stream` as they happen.
+    /// With `keep_derivations` false the learned constraints' derivations,
+    /// and the terms of those that are no rows, are dropped once streamed.
+    pub fn with_stream(
+        mut self,
+        stream: Option<Box<ProofStream<'static>>>,
+        keep_derivations: bool,
+    ) -> Self {
+        self.stream = stream;
+        self.keep_derivations = keep_derivations;
+        self
+    }
+
+    /// Give back the stream, after the solve.
+    pub fn take_stream(&mut self) -> Option<Box<ProofStream<'static>>> {
+        self.stream.take()
+    }
+
+    /// Whether the solve must record the facts a proof is made of: the
+    /// bound-consistency literals and the learned rows' derivations.
+    pub fn collecting(&self) -> bool {
+        self.enabled || self.stream.is_some()
+    }
+
+    /// Write to the stream the bound-consistency literals logged since the
+    /// last call; `log` is the solve's log. They are written at once: each
+    /// was forced by the rows and the fixings made so far, every one of which
+    /// the stream already holds. Unless the certificate is stored as well,
+    /// the log is then emptied.
+    pub(super) fn stream_bc(&mut self, log: &mut Vec<(VarId, bool, usize)>) {
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+        stream.bound_consistency(log[self.bc_streamed..].iter().copied());
+        stream.flush_bound_consistency();
+        if self.enabled {
+            self.bc_streamed = log.len();
+        } else {
+            // Freed, not cleared: the first closure logs most of its literals.
+            *log = Vec::new();
+        }
+    }
+
+    /// Derive in the stream the constraints learned since the last call, which
+    /// must be whole analyses. `matrix` holds the rows added so far.
+    pub(super) fn stream_learned(&mut self, learned: &mut LearnedRows, matrix: &ConstraintMatrix) {
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+        let pending = &learned.pending[self.learned_streamed..];
+        if pending.is_empty() {
+            return;
+        }
+        // The terms of the rows in the matrix, which the matrix holds.
+        let in_matrix: Vec<Vec<(VarId, i64)>> = pending
+            .iter()
+            .map(|p| match p.placement {
+                Placement::Row(c) => matrix.row(c).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let rows: Vec<(LoggedRow<'_>, bool)> = pending
+            .iter()
+            .zip(&in_matrix)
+            .map(|(p, terms)| {
+                let (row, terms, rhs, stated): (_, &[(VarId, i64)], _, _) = match p.placement {
+                    Placement::Row(c) => (Some(c), terms, matrix.rhs(c), true),
+                    Placement::Restart => {
+                        let row = p
+                            .row
+                            .as_ref()
+                            .expect("a row added after the solve has terms");
+                        (None, &row.terms, row.rhs, true)
+                    }
+                    Placement::ProofOnly => (None, &[], 0, false),
+                };
+                let logged = LoggedRow {
+                    row,
+                    terms,
+                    rhs,
+                    derivation: p.derivation.as_ref(),
+                };
+                (logged, stated)
+            })
+            .collect();
+        stream.learned(learned.first_index + self.learned_streamed, &rows);
+        drop(rows);
+        if !self.keep_derivations {
+            for p in &mut learned.pending[self.learned_streamed..] {
+                p.derivation = None;
+                if p.placement == Placement::ProofOnly {
+                    p.row = None;
+                }
+            }
+        }
+        self.learned_streamed = learned.pending.len();
     }
 
     /// The collected certificate groups, in solve order.
@@ -164,7 +279,7 @@ impl CertLog {
     /// an equality's signed `eq_weight` selects the row matching its sign. No-op
     /// when disabled.
     pub(super) fn record_farkas_ray(&mut self, dir: &Direction, nc: usize) {
-        if !self.enabled {
+        if !self.collecting() {
             return;
         }
         let ray = (0..nc)
@@ -183,12 +298,34 @@ impl CertLog {
     /// **Must be called while `rc` is a consistent dual** — `δ_∅`, the slacks, and
     /// the just-fixed variables' reduced costs all in sync — i.e. immediately at
     /// the fixing site, before any further EPT mutates the dual.
-    pub(super) fn record(&mut self, rc: &mut ReducedCosts, nc: usize, rc_fixed: &[(VarId, bool)]) {
+    ///
+    /// When the solve streams its proof, the group is written to it here, from
+    /// the live dual over `matrix` (the solve's rows, learned ones included).
+    pub(super) fn record(
+        &mut self,
+        rc: &mut ReducedCosts,
+        matrix: &ConstraintMatrix,
+        rc_fixed: &[(VarId, bool)],
+    ) {
         if rc_fixed.len() <= self.recorded_len {
             return;
         }
         for &(j, value) in &rc_fixed[self.recorded_len..] {
             rc.materialize_fixing(j, value);
+        }
+        let nc = matrix.num_constraints();
+        if let Some(stream) = self.stream.as_mut() {
+            let rc_ref: &ReducedCosts = rc;
+            stream.group(
+                matrix,
+                rc_ref.num_vars(),
+                self.recorded_len,
+                &rc_fixed[self.recorded_len..],
+                (0..nc).filter_map(|i| {
+                    let s = rc_ref.rc_slack(ConstraintId(i as u32));
+                    (!s.is_zero()).then(|| (i, to_r(s)))
+                }),
+            );
         }
         if !self.enabled {
             self.recorded_len = rc_fixed.len();

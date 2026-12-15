@@ -600,6 +600,21 @@ Other queues, not repeated here:
 
 ## Engineering
 
+### Proof logging changes ticks under an upper bound
+- **Status:** found 2026-12-15; predates proof streaming. The same run
+  takes a few ticks fewer or more with proof logging on (e.g. 1554 against
+  1552), with the same bound. Seen only with an upper bound and clause
+  propagators. Runs without an upper bound (the paper's) replay exactly.
+- **What:** the first closure build in `RootCache::prepare_pass` (`root_cache.rs`,
+  "capture the root closure C(0)") runs a scratch `rebuild_BC_closure` on
+  the live `groups` when BC literals are collected. Its ticks go to a scratch
+  counter, but it moves the clause propagators' watches, so the real rebuild
+  that follows searches different watches (`clause_watch`, `clause_search`).
+  `--verify-dual` collects the same log and shows the same change.
+- **Next:** take C(0) without touching the propagators' state (a copy, or a
+  save and restore of the watches), then check that ticks match with and
+  without `--prooflog` over random instances with an upper bound.
+
 ### The API fuzzer's tables are narrow
 
 `tools/api-fuzz` generates tables of arity 1 or 2 over binary domains, often

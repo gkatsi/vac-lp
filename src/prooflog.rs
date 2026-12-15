@@ -48,50 +48,21 @@ use crate::model::ConstraintId;
 use crate::rational::Rational;
 use crate::sparse::ConstraintMatrix;
 
-/// OPB row layout for the constraint set. For constraint `i`, `ge_id[i]` is the
-/// 1-based id of its `>=` row; `le_id[i]` is `Some(id)` of its `<=` row iff `i`
-/// is an equality. `total` is the row count (= `#constraint=` in the OPB and the
-/// `f` count in the `.pbp`). The order matches [`write_opb`]: each constraint's
-/// `>=` row, then (for equalities) its `<=` row, so the loader numbers them
-/// identically. A derived row (`derived[i]`, a learned row) has no OPB row:
-/// its `ge_id` is 0 until the proof derives it.
-pub(crate) struct OpbRows {
-    pub ge_id: Vec<usize>,
-    pub le_id: Vec<Option<usize>>,
-    pub total: usize,
-}
-
-pub(crate) fn opb_rows(matrix: &ConstraintMatrix, derived: &[bool]) -> OpbRows {
-    let nc = matrix.num_constraints();
-    let mut ge_id = Vec::with_capacity(nc);
-    let mut le_id = Vec::with_capacity(nc);
-    let mut rid = 0usize;
-    for (i, &derived) in derived.iter().enumerate().take(nc) {
-        if derived {
-            ge_id.push(0);
-            le_id.push(None);
-            continue;
-        }
-        rid += 1;
-        ge_id.push(rid);
-        if matrix.is_equality(ConstraintId(i as u32)) {
-            rid += 1;
-            le_id.push(Some(rid));
-        } else {
-            le_id.push(None);
-        }
-    }
-    OpbRows {
-        ge_id,
-        le_id,
-        total: rid,
-    }
+/// The number of OPB rows (= `#constraint=` in the OPB and the `f` count in
+/// the `.pbp`). [`write_opb`] writes each constraint's `>=` row, then (for an
+/// equality) its `<=` row, and leaves out a derived row (`derived[i]`, a
+/// learned row), which the proof derives.
+pub(crate) fn opb_row_count(matrix: &ConstraintMatrix, derived: &[bool]) -> usize {
+    (0..matrix.num_constraints())
+        .filter(|&i| !derived.get(i).copied().unwrap_or(false))
+        .map(|i| 1 + usize::from(matrix.is_equality(ConstraintId(i as u32))))
+        .sum()
 }
 
 /// Write the LP as an OPB 0/1 ILP. Variables `VarId(j)` map to `x{j+1}`;
 /// constraints are emitted in `ConstraintId` order. An inequality emits its
 /// single `>=` row; an equality emits its `>=` row immediately followed by the
-/// `<=` row written as `Σ −a_ij x_j >= −b_i`, matching [`opb_rows`]. A derived
+/// `<=` row written as `Σ −a_ij x_j >= −b_i`, matching [`opb_row_count`]. A derived
 /// row (`derived[i]`) is left out. A nonzero `offset` is written as the
 /// objective's constant term.
 pub fn write_opb(
@@ -103,7 +74,7 @@ pub fn write_opb(
 ) -> io::Result<()> {
     let nv = obj.len();
     let nc = matrix.num_constraints();
-    let total = opb_rows(matrix, derived).total;
+    let total = opb_row_count(matrix, derived);
     writeln!(w, "* #variable= {nv} #constraint= {total}")?;
     write!(w, "min:")?;
     for (j, &c) in obj.iter().enumerate() {
@@ -332,13 +303,18 @@ pub(crate) fn render_sum(tokens: &[String]) -> String {
 /// line type simply cannot forget to bump the counter, because there is no
 /// other way to write an id-consuming line.
 pub(crate) struct PbpWriter<'a> {
-    w: &'a mut dyn Write,
+    w: Box<dyn Write + 'a>,
     next_id: usize,
 }
 
 impl<'a> PbpWriter<'a> {
-    pub(crate) fn new(w: &'a mut dyn Write) -> Self {
+    pub(crate) fn new(w: Box<dyn Write + 'a>) -> Self {
         PbpWriter { w, next_id: 0 }
+    }
+
+    /// Flush the output.
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
     }
 
     /// Write the `.pbp` header (`pseudo-Boolean proof version 3.0` and `f

@@ -905,13 +905,20 @@ pub fn vac_with_stats(
             },
             ticks,
         );
-        cert.record(rc, nc, rc_fixed);
+        cert.record(rc, current(&grown, problem).matrix, rc_fixed);
     }
 
     crate::mem_built!("vac: propagator layout", groups.layout(nc, nv, ticks));
     let mut root_cache = {
         crate::trace_scope!("root_cache_new");
-        RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups)
+        RootClosureCache::new(
+            problem.matrix,
+            nv,
+            pure_lp,
+            fold_min,
+            cert.collecting(),
+            groups,
+        )
     };
     root_cache.replay_on_fallback = propagation.replay;
     root_cache.quiet.enabled = propagation.quiet_rows;
@@ -935,6 +942,8 @@ pub fn vac_with_stats(
                 stats.perturb_restored = true;
             }
             groups.report(stats);
+            cert.stream_bc(&mut root_cache.bc_log);
+            cert.stream_learned(learned, current(&grown, problem).matrix);
             if cert.enabled {
                 cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
             }
@@ -969,6 +978,7 @@ pub fn vac_with_stats(
     let mut closure_seen =
         match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups) {
             Ok(root_len) => {
+                cert.stream_bc(&mut root_cache.bc_log);
                 groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
                 // Without restarts no run follows the first, so a detection
                 // held for its end (`DetectLimits::defer_root`) runs now.
@@ -1033,7 +1043,7 @@ pub fn vac_with_stats(
                     },
                     ticks,
                 );
-                cert.record(rc, problem.matrix.num_constraints(), rc_fixed);
+                cert.record(rc, problem.matrix, rc_fixed);
             }
             if verify_dual_each_iteration {
                 verify_dual(problem.matrix, problem.obj, rc, "group DAC");
@@ -1132,6 +1142,7 @@ pub fn vac_with_stats(
         {
             finish!(reason);
         }
+        cert.stream_bc(&mut root_cache.bc_log);
         if verify_dual_each_iteration {
             verify_dual(problem.matrix, problem.obj, rc, "root closure");
         }
@@ -1317,6 +1328,7 @@ pub fn vac_with_stats(
                         finish!(reason);
                     }
                 };
+                cert.stream_bc(&mut root_cache.bc_log);
                 if closure_seen != Some(root_len) {
                     groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
                     closure_seen = Some(root_len);
@@ -1687,7 +1699,7 @@ pub fn vac_with_stats(
                                 },
                                 ticks,
                             );
-                            cert.record(rc, nc, rc_fixed);
+                            cert.record(rc, current(&grown, problem).matrix, rc_fixed);
                         }
                         on_event(VacEvent::Step {
                             bound: to_r(rc.delta_zero()),
@@ -2195,6 +2207,11 @@ pub fn vac_with_stats(
                                     ) {
                                         test_column!(conflict_c, definition);
                                     }
+                                    // A group may price the rows just added.
+                                    cert.stream_learned(
+                                        learned,
+                                        current(&grown, problem).matrix,
+                                    );
                                     true
                                 }
                                 _ => false,
@@ -2503,7 +2520,7 @@ pub fn vac_with_stats(
                 );
                 if moved > 0 {
                     if upper_bound.is_some() {
-                        cert.record(rc, nc, rc_fixed);
+                        cert.record(rc, current(&grown, problem).matrix, rc_fixed);
                         rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
                     }
                     // The move can lower the bound: count rows learned
@@ -2684,7 +2701,7 @@ pub fn vac_with_stats(
                                     },
                                     ticks,
                                 );
-                                cert.record(rc, nc, rc_fixed);
+                                cert.record(rc, current(&grown, problem).matrix, rc_fixed);
                             }
                             on_event(VacEvent::Step {
                                 bound: to_r(rc.delta_zero()),
@@ -2737,7 +2754,7 @@ pub fn vac_with_stats(
             stats,
         ) {
             if upper_bound.is_some() {
-                cert.record(rc, nc, rc_fixed);
+                cert.record(rc, current(&grown, problem).matrix, rc_fixed);
                 // The moves fixed columns outside the scan and changed
                 // reduced costs throughout: seed it afresh, as after F∅IC.
                 rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
@@ -2779,6 +2796,8 @@ pub fn vac_with_stats(
     // BC-forced (rows force it) and rc-fixed (the scan also fixed it); it stays in
     // `bc_forced`, and the emitter derives it via the simpler BC `rup` unit and
     // skips its redundant reduced-cost `pol`.
+    cert.stream_bc(&mut root_cache.bc_log);
+    cert.stream_learned(learned, current(&grown, problem).matrix);
     if cert.enabled {
         cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
     }

@@ -602,6 +602,35 @@ fn write_dual(solver: &Solver, out: &mut impl std::io::Write) -> std::io::Result
     Ok(())
 }
 
+/// Open the proof stream: write the `.opb` and start the `.pbp`.
+fn open_proof_stream(
+    solver: &mut Solver,
+    opb_path: &str,
+    pbp_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let mut opb = std::io::BufWriter::new(std::fs::File::create(opb_path)?);
+    let pbp = std::io::BufWriter::new(std::fs::File::create(pbp_path)?);
+    solver.stream_proof(&mut opb, Box::new(pbp))?;
+    opb.flush()?;
+    Ok(())
+}
+
+/// Finish the streamed proof; on failure remove both files, which do not make
+/// a proof.
+fn finish_proof_stream(
+    solver: &mut Solver,
+    opb_path: &str,
+    pbp_path: &str,
+) -> Result<vac_lp::vac::ProofSummary, Box<dyn std::error::Error>> {
+    solver.finish_proof().map_err(|e| {
+        let _ = std::fs::remove_file(opb_path);
+        let _ = std::fs::remove_file(pbp_path);
+        e.into()
+    })
+}
+
 fn emit_proof_files(
     solver: &Solver,
     opb_path: &str,
@@ -737,6 +766,7 @@ fn main() {
     let mut step_rule = vac_lp::ept::StepRule::Near;
     let mut step_random_power = 2u32;
     let mut prooflog = false;
+    let mut proof_stored = false;
     let mut proof_opb: Option<String> = None;
     let mut proof_pbp: Option<String> = None;
     let mut write_lp_path: Option<String> = None;
@@ -1179,6 +1209,10 @@ fn main() {
                     process::exit(1);
                 }
                 trace_path = Some(args[i].clone());
+            }
+            "--proof-stored" => {
+                prooflog = true;
+                proof_stored = true;
             }
             "--prooflog" => {
                 prooflog = true;
@@ -1696,6 +1730,10 @@ fn main() {
             );
             eprintln!("                        the lower bound, certifying rc-fixings)");
             eprintln!("  --proof-opb <path>    Override the .opb output path (implies --prooflog)");
+            eprintln!(
+                "  --proof-stored        Tooling: keep the proof's facts and write it after the \
+                 solve, as the API's write_prooflog does (implies --prooflog)"
+            );
             eprintln!("  --proof-pbp <path>    Override the .pbp output path (implies --prooflog)");
             eprintln!(
                 "  --write-lp <path>     Write the model being solved in .lp format, then solve"
@@ -2037,7 +2075,9 @@ fn main() {
         solver.set_restart(restart);
     }
     if prooflog {
-        solver.set_collect_certificate(true);
+        if proof_stored {
+            solver.set_collect_certificate(true);
+        }
         // The proof certifies the bound this binary prints, offset included.
         solver.set_objective_offset(polytope.as_ref().map_or(0, |p| p.objective_offset));
     }
@@ -2096,6 +2136,26 @@ fn main() {
         // the negative objective coefficients.
         log.write(0.0, &solver.lower_bound());
         log.next = 0;
+    }
+    // The proof files. Streamed (the default), the `.opb` and the `.pbp`
+    // header are written now and the `.pbp` grows as the solve goes.
+    let proof_paths = prooflog.then(|| {
+        let stem = std::path::Path::new(&input_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "proof".to_string());
+        (
+            proof_opb.clone().unwrap_or_else(|| format!("{stem}.opb")),
+            proof_pbp.clone().unwrap_or_else(|| format!("{stem}.pbp")),
+        )
+    });
+    if let Some((opb_path, pbp_path)) = proof_paths.as_ref().filter(|_| !proof_stored)
+        && let Err(e) = open_proof_stream(&mut solver, opb_path, pbp_path)
+    {
+        eprintln!("prooflog: error: {e}");
+        let _ = std::fs::remove_file(opb_path);
+        let _ = std::fs::remove_file(pbp_path);
+        process::exit(1);
     }
     let mut iter_num = 0u64;
     let solve_start = std::time::Instant::now();
@@ -2188,14 +2248,13 @@ fn main() {
         }
     }
 
-    if prooflog {
-        let stem = std::path::Path::new(&input_path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "proof".to_string());
-        let opb_path = proof_opb.unwrap_or_else(|| format!("{stem}.opb"));
-        let pbp_path = proof_pbp.unwrap_or_else(|| format!("{stem}.pbp"));
-        match emit_proof_files(&solver, &opb_path, &pbp_path) {
+    if let Some((opb_path, pbp_path)) = proof_paths {
+        let written = if proof_stored {
+            emit_proof_files(&solver, &opb_path, &pbp_path)
+        } else {
+            finish_proof_stream(&mut solver, &opb_path, &pbp_path)
+        };
+        match written {
             Ok(summary) => {
                 if !quiet {
                     eprintln!("prooflog: wrote {opb_path} and {pbp_path}");

@@ -41,9 +41,9 @@ use crate::ticks::costs::{
 };
 use crate::vac::{
     CertLog, DEFAULT_FOLD_MIN, DEFAULT_RESTART, DEFAULT_THETA_DIVISOR, DEFAULT_TOLERANCE,
-    InfeasibilitySource, LoopOptions, OracleOptions, ProofEmitError, ProofGoal, ProofSummary,
-    PropagationOptions, RcFixGroup, RestartOptions, ScheduleOptions, StopReason, VacEvent,
-    VacStats, emit_prooflog, vac_with_stats,
+    InfeasibilitySource, LoopOptions, OracleOptions, ProofEmitError, ProofGoal, ProofStream,
+    ProofSummary, PropagationOptions, RcFixGroup, RestartOptions, ScheduleOptions, StopReason,
+    VacEvent, VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -72,6 +72,16 @@ pub enum ProofLogError {
     /// now — two different models — so it is declined. Call `solve()` again
     /// before writing the proof.
     ModelEditedSinceSolve,
+    /// [`stream_proof`](Solver::stream_proof) was called after a solve that
+    /// fixed variables or learned rows, or twice: the stream would miss what
+    /// that solve did.
+    StreamAfterSolve,
+    /// [`finish_proof`](Solver::finish_proof) was called with no stream open.
+    NoStream,
+    /// The model or the fixings were edited while the proof was being
+    /// streamed. The stream's formula is the model it started with, so it
+    /// cannot certify a bound over another.
+    ModelEditedWhileStreaming,
 }
 
 impl std::fmt::Display for ProofLogError {
@@ -98,6 +108,17 @@ impl std::fmt::Display for ProofLogError {
                 "proof log unsupported: the model was edited after the last \
                  solve(); the bound was reached on a different model. Call \
                  solve() again before writing the proof"
+            ),
+            ProofLogError::StreamAfterSolve => write!(
+                f,
+                "proof log unsupported: a proof stream must be opened before the \
+                 first solve() that fixes variables or learns rows, and only once"
+            ),
+            ProofLogError::NoStream => write!(f, "no proof stream is open"),
+            ProofLogError::ModelEditedWhileStreaming => write!(
+                f,
+                "proof log unsupported: the model was edited while the proof was \
+                 streamed; the stream certifies the model it started with"
             ),
         }
     }
@@ -769,6 +790,13 @@ pub struct Solver {
     learned_entries: Vec<LearnedEntry>,
     /// Told of each learned row as it is added, and of its removal.
     proof_tracer: Option<Box<dyn ProofTracer>>,
+    /// The proof being written as the solves go
+    /// ([`stream_proof`](Solver::stream_proof)), held between solves.
+    proof_stream: Option<Box<ProofStream<'static>>>,
+    /// Whether a proof was streamed at all, and whether the model was edited
+    /// since it started.
+    streaming: bool,
+    stream_broken: bool,
     /// Whether propagation replays the previous iteration's productive
     /// propagator calls first (§7.3).
     replay: bool,
@@ -973,6 +1001,9 @@ impl Solver {
             learned: LearnedRows::default(),
             learned_entries: Vec::new(),
             proof_tracer: None,
+            proof_stream: None,
+            streaming: false,
+            stream_broken: false,
             replay: true,
             retract: true,
             quiet_rows: true,
@@ -1101,6 +1132,9 @@ impl Solver {
             learned: LearnedRows::default(),
             learned_entries: Vec::new(),
             proof_tracer: None,
+            proof_stream: None,
+            streaming: false,
+            stream_broken: false,
             replay: true,
             retract: true,
             quiet_rows: true,
@@ -1264,7 +1298,7 @@ impl Solver {
         self.unit_row_for_var.push([NO_ROW; 2]);
         self.warm_start_dirty = true;
         self.csc_dirty = true;
-        self.model_edited_since_solve = true;
+        self.note_model_edit();
         Ok(id)
     }
 
@@ -1323,7 +1357,7 @@ impl Solver {
             // An ignored box row never reaches the proof, but the rule stays
             // uniform: every public model edit marks, so "was the model edited
             // after the last solve?" needs no per-row reasoning to answer.
-            self.model_edited_since_solve = true;
+            self.note_model_edit();
             return Ok(id);
         }
         self.public_to_internal_constraint.push(None);
@@ -1345,7 +1379,7 @@ impl Solver {
         self.public_to_internal_constraint
             .set(id.0 as usize, internal_id);
         self.public_model_constraints.push(id);
-        self.model_edited_since_solve = true;
+        self.note_model_edit();
     }
 
     /// Declare the marginalization rows of one cost function in the local
@@ -1781,7 +1815,8 @@ impl Solver {
                 SlackRows::new()
             )));
         }
-        self.learned.record = self.collect_certificate || self.proof_tracer.is_some();
+        self.learned.record =
+            self.collect_certificate || self.proof_tracer.is_some() || self.proof_stream.is_some();
         self.learned.first_index = self.learned_entries.len();
         // A learned row is used only if it propagates ahead of the model rows
         // that force the same literals; rows learned during the run join after
@@ -1814,9 +1849,17 @@ impl Solver {
         // Collect per-fixing certificates when requested (or implied by the
         // per-iteration dual verification, which re-checks them at termination).
         let collecting = self.verify_dual_each_iteration || self.collect_certificate;
+        if let Some(stream) = self.proof_stream.as_mut() {
+            // A tighter upper bound since the last solve gets its own cutoff,
+            // which the groups from here on price.
+            stream.cutoff(self.upper_bound, self.incumbent.as_deref(), &self.obj);
+        }
         let mut cert = crate::mem_built!(
             "solve: certificate log",
-            CertLog::with_recorded_prefix(collecting, existing_rc_fixings)
+            CertLog::with_recorded_prefix(collecting, existing_rc_fixings).with_stream(
+                self.proof_stream.take(),
+                self.collect_certificate || self.proof_tracer.is_some(),
+            )
         );
         let problem = Problem {
             matrix: &self.matrix,
@@ -2053,6 +2096,7 @@ impl Solver {
         // solves made keep the provenance those solves recorded. Their
         // `prefix_len` offsets continue from the inherited prefix, so the
         // accumulated log stays in solve order.
+        self.proof_stream = cert.take_stream();
         let (groups, bc_forced, farkas_ray) = cert.into_parts();
         self.certificate.extend(groups);
         self.bc_forced_log.extend(bc_forced);
@@ -2512,6 +2556,7 @@ impl Solver {
                     );
                     self.csc_dirty = true;
                     self.model_edited_since_solve = true;
+                    self.stream_broken |= self.streaming;
                     self.rc.set_rc_slack(internal, ActiveScalar::from(0));
                 }
                 None => {
@@ -2635,6 +2680,9 @@ impl Solver {
                     let row = row.expect("a row added after the solve has terms");
                     self.rc.push_constraint();
                     let id = self.push_model_row(&row.terms, row.rhs, false);
+                    if let Some(stream) = self.proof_stream.as_mut() {
+                        stream.bind_row(self.learned_entries.len(), id);
+                    }
                     self.public_to_internal_constraint.push(Some(id));
                     self.public_box_row.push(NO_BOX_ROW);
                     Some(id)
@@ -3135,6 +3183,109 @@ impl Solver {
             return Err(ProofLogError::CertificateNotCollected);
         }
 
+        let goal = self.proof_goal()?;
+        let effective_obj = self.effective_objective();
+        let var_index = build_csc(&self.matrix, self.obj.len());
+        let problem = Problem {
+            matrix: &self.matrix,
+            var_index: &var_index,
+            obj: &self.obj,
+            var_names: &self.var_names,
+        };
+        Ok(emit_prooflog(
+            &problem,
+            &self.obj,
+            self.objective_offset,
+            &effective_obj,
+            self.upper_bound,
+            self.incumbent.as_deref(),
+            &self.rc,
+            &self.certificate,
+            &self.bc_forced_log,
+            &learned,
+            goal,
+            opb,
+            pbp,
+        )?)
+    }
+
+    /// Write the proof as the solves go: the model to `opb` now, and to `pbp`
+    /// the header now, then each learned row, bound-consistency literal and
+    /// group of reduced-cost fixings as the solves make them, and the final
+    /// bound at [`finish_proof`](Self::finish_proof). The solver then keeps
+    /// none of them, so the memory the proof costs does not grow with the
+    /// number of fixings; [`write_prooflog`](Self::write_prooflog) needs them
+    /// all stored until the end.
+    ///
+    /// Call it once the model is built, before the first `solve()` that fixes
+    /// variables or learns rows. The model must not change afterwards: rows,
+    /// columns or the fixing ledger edited while streaming make
+    /// [`finish_proof`](Self::finish_proof) refuse. The upper bound may be
+    /// tightened between solves; each new one gets its own cutoff.
+    ///
+    /// Streaming does not change the solve: its trajectory, ticks and bound
+    /// are those of a solve without a proof.
+    pub fn stream_proof(
+        &mut self,
+        opb: &mut dyn Write,
+        pbp: Box<dyn Write>,
+    ) -> Result<(), ProofLogError> {
+        if self.streaming || !self.learned_entries.is_empty() || !self.fixed_literals.is_empty() {
+            return Err(ProofLogError::StreamAfterSolve);
+        }
+        if self.last_result == SolveResult::InvalidModel {
+            return Err(ProofLogError::InvalidModel);
+        }
+        let derived = vec![false; self.matrix.num_constraints()];
+        crate::prooflog::write_opb(
+            opb,
+            &self.obj,
+            self.objective_offset,
+            &self.matrix,
+            &derived,
+        )
+        .map_err(|e| ProofLogError::Emit(e.into()))?;
+        let mut stream = ProofStream::new(pbp, self.obj.len(), &self.matrix, &derived)
+            .map_err(|e| ProofLogError::Emit(e.into()))?;
+        stream.cutoff(self.upper_bound, self.incumbent.as_deref(), &self.obj);
+        self.proof_stream = Some(Box::new(stream));
+        self.streaming = true;
+        self.stream_broken = false;
+        Ok(())
+    }
+
+    /// Finish the proof [`stream_proof`](Self::stream_proof) opened: the
+    /// final bound of the last solve (or the refutation of an infeasible
+    /// one), the conclusion, and a flush. Refuses as
+    /// [`write_prooflog`](Self::write_prooflog) does, and when the model was
+    /// edited while streaming.
+    pub fn finish_proof(&mut self) -> Result<ProofSummary, ProofLogError> {
+        let stream = self.proof_stream.take().ok_or(ProofLogError::NoStream)?;
+        if self.stream_broken {
+            return Err(ProofLogError::ModelEditedWhileStreaming);
+        }
+        let goal = self.proof_goal()?;
+        let effective_obj = self.effective_objective();
+        Ok(stream.finish(
+            &self.matrix,
+            self.objective_offset,
+            &self.obj,
+            &effective_obj,
+            self.upper_bound,
+            &self.rc,
+            goal,
+        )?)
+    }
+
+    /// What the proof of the last solve certifies: its bound, or the
+    /// infeasibility it found.
+    fn proof_goal(&self) -> Result<ProofGoal<'_>, ProofLogError> {
+        if self.last_result == SolveResult::InvalidModel {
+            return Err(ProofLogError::InvalidModel);
+        }
+        if self.model_edited_since_solve {
+            return Err(ProofLogError::ModelEditedSinceSolve);
+        }
         // Infeasible instances have no lower bound to certify, only a refutation.
         // A bound-consistency conflict is a unit-propagation proof VeriPB's RUP
         // faithfully replays (RUP ⊇ our BC). An elementary-projection (LP/Farkas)
@@ -3146,7 +3297,7 @@ impl Solver {
         // faithful proof cannot be rendered, so decline rather than emit a wrong
         // one.
         // A bound past the objective's range over the box is refuted by the
-        // derived bound itself, below.
+        // derived bound itself.
         let past_box = self.last_infeasibility_source == Some(InfeasibilitySource::ObjectiveBox);
         if self.last_result == SolveResult::Infeasible && !past_box {
             let farkas_ray = match self.last_infeasibility_source {
@@ -3161,64 +3312,18 @@ impl Solver {
                     return Err(ProofLogError::Infeasible);
                 }
             };
-            let effective_obj = self.effective_objective();
-            let var_index = build_csc(&self.matrix, self.obj.len());
-            let problem = Problem {
-                matrix: &self.matrix,
-                var_index: &var_index,
-                obj: &self.obj,
-                var_names: &self.var_names,
-            };
-            return Ok(emit_prooflog(
-                &problem,
-                &self.obj,
-                self.objective_offset,
-                &effective_obj,
-                self.upper_bound,
-                self.incumbent.as_deref(),
-                &self.rc,
-                &self.certificate,
-                &self.bc_forced_log,
-                &learned,
-                ProofGoal::Infeasible { farkas_ray },
-                opb,
-                pbp,
-            )?);
+            return Ok(ProofGoal::Infeasible { farkas_ray });
         }
-
-        // The emitter owns the whole final-bound reconstruction now: it picks the
+        // The emitter owns the whole final-bound reconstruction: it picks the
         // floored form (never over-folds) or, for an integer bound δ_∅ > LP_opt,
         // the form that folds the converged BC-forced closure, emits it, and lets
         // VeriPB verify. We pass the full converged closure and the reported bound;
         // there is no separate certifiability precheck here.
-        let effective_obj = self.effective_objective();
-        let var_index = build_csc(&self.matrix, self.obj.len());
-        let problem = Problem {
-            matrix: &self.matrix,
-            var_index: &var_index,
-            obj: &self.obj,
-            var_names: &self.var_names,
-        };
-        let summary = emit_prooflog(
-            &problem,
-            &self.obj,
-            self.objective_offset,
-            &effective_obj,
-            self.upper_bound,
-            self.incumbent.as_deref(),
-            &self.rc,
-            &self.certificate,
-            &self.bc_forced_log,
-            &learned,
-            ProofGoal::Bound {
-                final_bound: self.lower_bound(),
-                bc_closure: &self.bc_closure,
-                refute: past_box,
-            },
-            opb,
-            pbp,
-        )?;
-        Ok(summary)
+        Ok(ProofGoal::Bound {
+            final_bound: self.lower_bound(),
+            bc_closure: &self.bc_closure,
+            refute: past_box,
+        })
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────────
@@ -3661,7 +3766,7 @@ impl Solver {
             let b = self.box_row(c_id).expect("resolved above");
             if implied_by_unit_box(terms, rhs, is_equality) {
                 self.box_rows.replace_row(b, terms, rhs, is_equality);
-                self.model_edited_since_solve = true;
+                self.note_model_edit();
             } else {
                 self.box_rows.replace_row(b, &[], 0, false);
                 self.public_box_row[index] = NO_BOX_ROW;
@@ -3746,7 +3851,7 @@ impl Solver {
             is_equality,
         );
         self.csc_dirty = true;
-        self.model_edited_since_solve = true;
+        self.note_model_edit();
     }
 
     /// The row in `box_rows` of public ID `c`, if it has one.
@@ -3769,7 +3874,15 @@ impl Solver {
         (id, true)
     }
 
+    /// The model changed: the last solve's bound no longer describes it, and a
+    /// proof being streamed no longer certifies it.
+    fn note_model_edit(&mut self) {
+        self.model_edited_since_solve = true;
+        self.stream_broken |= self.streaming;
+    }
+
     fn invalidate_fixing_ledger(&mut self) {
+        self.stream_broken |= self.streaming;
         self.rc.clear_fixing_rows();
         self.fixed_literals.clear();
         self.bc_closure.clear();
