@@ -756,41 +756,18 @@ impl RootClosureCache {
             // The closure is built afresh: every row's range is taken again.
             self.root_range.clear();
             self.unblocked_rows.clear();
-            // Proof-log: capture the root closure C(0) — literals forced by the
-            // rows alone, independent of any rc-fixing — so the emitter can fold
-            // them into the *first* rc-fixing group's `pol`s. The seeded build
-            // below would attribute them to the seed's prefix, one group too late.
-            // A throwaway tick counter keeps the deterministic solve trajectory
-            // untouched; a conflict here (rows infeasible) is ignored — the seeded
-            // build reports it as `Infeasible` and the Bound proof path never runs.
-            if self.collect_bc && !rc_fixed.is_empty() {
-                let mut scratch_ticks = TickCounter::unlimited();
-                let _ = rebuild_BC_closure(
-                    &folded_problem,
-                    rc,
-                    &mut scratch_ticks,
-                    &[],
-                    &mut self.root_trail,
-                    &mut self.root_slack,
-                    &mut self.queue,
-                    &mut self.propagation_buffers,
-                    self.pure_lp,
-                    groups,
-                );
-                log_bc_forced(
-                    &self.root_trail,
-                    &mut self.bc_log,
-                    &mut self.bc_logged,
-                    0,
-                    0,
-                );
-            }
-            // First build: seed every fixing and propagate all constraints.
-            let conflict = rebuild_BC_closure(
+            // Build in two phases: the rows alone first, then the fixings over
+            // that closure. The first phase's literals are the root closure
+            // C(0), forced independently of any reduced-cost fixing; the proof
+            // log attributes them to the first fixing group (prefix 0), the
+            // rest to the current prefix. Both runs, logged or not, build the
+            // same way, so logging cannot change what propagation sees.
+            let seeded_at_once = self.pure_lp || rc_fixed.is_empty();
+            let mut conflict = rebuild_BC_closure(
                 &folded_problem,
                 rc,
                 ticks,
-                rc_fixed,
+                if seeded_at_once { rc_fixed } else { &[] },
                 &mut self.root_trail,
                 &mut self.root_slack,
                 &mut self.queue,
@@ -799,6 +776,31 @@ impl RootClosureCache {
                 groups,
             )
             .is_some();
+            if !seeded_at_once && !conflict {
+                if self.collect_bc {
+                    log_bc_forced(
+                        &self.root_trail,
+                        &mut self.bc_log,
+                        &mut self.bc_logged,
+                        0,
+                        0,
+                    );
+                }
+                conflict = extend_BC_closure(
+                    &folded_problem,
+                    rc,
+                    ticks,
+                    rc_fixed,
+                    self.folded_matrix.num_constraints(),
+                    std::iter::empty(),
+                    &mut self.root_trail,
+                    &mut self.root_slack,
+                    &mut self.queue,
+                    &mut self.propagation_buffers,
+                    groups,
+                )
+                .is_some();
+            }
             // Log BC facts forced by the seed prefix (dedup skips C(0), logged
             // above at prefix 0); attributed to the current rc-fixed prefix. Logged
             // even on conflict: the pre-conflict forced literals are valid units the
