@@ -10,11 +10,21 @@ arising in MaxSAT, WCSP, and similar combinatorial optimization contexts, and is
 designed to be called repeatedly as a preprocessing or bounding component
 inside a larger solver.
 
+### Disclaimer
+
+Everything in this repository except for this note is
+LLM-generated. For a human-written description of the algorithms,
+refer to the published papers below. However, some parts are under
+submission, so for anything in the "Beyond the published algorithms"
+section, this repository has the only publically available
+description.
+
 ## Key properties
 
 - **Lower-bound guarantee**: the bound never exceeds the 0/1 optimum. Pure EPT
   updates are LP-dual valid; Boolean bound-consistency forcing can additionally
-  bank integer-valid improvements above the LP relaxation optimum.
+  raise the bound above the LP relaxation optimum by integer reasoning.
+- **Certification**: `--prooflog` writes a VeriPB proof of the reported bound.
 - **Incrementality**: `add_variable`, `add_constraint`, and `decompose_slack` all
   warm-start from the current dual state; repeated `solve()` calls are idempotent
   once VAC-consistent.
@@ -28,7 +38,7 @@ inside a larger solver.
 
 ## Algorithm overview
 
-The solver implements F∅IC + VAC as described in:
+The starting point is F∅IC + VAC as described in:
 
 - Cooper et al., "Soft arc consistency revisited", *AIJ* 174 (2010) 449–478. — VAC and
   the θ-scheduling optimization (VAC_ε).
@@ -43,26 +53,55 @@ The solver implements F∅IC + VAC as described in:
 
 At a high level:
 
-1. **F∅IC**: for each constraint in order, run the continuous knapsack LP and apply
-   the resulting Equivalence Preserving Transformation (EPT) to tighten the dual.
+1. **F∅IC**: for each constraint, solve its continuous knapsack LP and apply
+   the resulting Equivalence Preserving Transformation (EPT) to tighten the
+   dual; rows sharing a column with an improved row are revisited.
 2. **VAC loop**: pick a threshold θ and virtually fix all variables
    whose reduced cost exceeds θ. Propagate, detect conflicts, use
    a single chronological reverse-trail analysis to combine existing
    constraints into an improving direction, solve another knapsack LP
    to find the maximum feasible step, then apply the EPT for that
    direction with the computed step. Repeat until no conflicts remain
-   at the current θ (or we exhaust precision), then halve θ.
-3. **Termination**: stop when θ is negligibly small (VAC-consistent), when the problem
-   is found infeasible, or when the tick budget is exhausted.
+   at the current θ, then lower θ.
+3. **Termination**: stop when θ falls to the convergence tolerance
+   (VAC-consistent), when the problem is found infeasible, or when the tick
+   budget is exhausted.
 
-See [`docs/ALGORITHM.md`](docs/ALGORITHM.md) for the implemented reason representation,
-the previous cyclic conflict analysis, chronological weakening, and EPT
-details. Completed design and performance investigations are recorded in
+### Beyond the published algorithms
+
+The solver goes well past the papers above. The main additions, each described
+in [`docs/ALGORITHM.md`](docs/ALGORITHM.md):
+
+- **Integer reasoning, not only LP reasoning.** Boolean bound-consistency
+  forcing and knapsack fixing use the 0/1 domain, so the bound can exceed the
+  LP relaxation optimum (§7.1–7.2). Optional cutting-planes conflict analysis,
+  as in pseudo-Boolean solvers, learns rows when a conflict yields no LP
+  direction, including rows over integer slack variables (§9.5–9.6).
+- **Single-pass chronological conflict analysis.** Reasons record a
+  chronological cutoff, so a direction is built in one reverse walk of the
+  trail without weakening (§8–9).
+- **A propagation engine.** A prioritized queue over propagator families (§7.4):
+  bound consistency, single-row knapsack LP propagation (§7.2), guided replay
+  of the previous successful propagation (§7.3), table propagation of cost
+  functions from WCSP local-polytope encodings (§7.5), and rows derived from
+  nested constraints (§7.6).
+- **Directions from an LP oracle.** Optionally, a Farkas certificate of the
+  θ-restricted LP, found by HiGHS or a built-in least-squares method, is used
+  as a direction (§6.6). `--learn-lsq` (learning plus the least-squares oracle)
+  is the recommended configuration when bound matters more than time.
+- **Upper bounds.** With an upper bound, reduced-cost fixing feeds the root
+  closure (§12).
+- **Exact, checked arithmetic.** Dyadic or rational scalars with no silent
+  rounding (§5.1).
+- **Certified bounds.** `--prooflog` writes a VeriPB proof of the reported
+  bound or of infeasibility ([`docs/VERIPB.md`](docs/VERIPB.md)).
+- **Incremental use and deterministic budgets** (below).
+
+See [`docs/ALGORITHM.md`](docs/ALGORITHM.md) for the full description, and
+[`docs/BOUND_QUALITY.md`](docs/BOUND_QUALITY.md) for what limits the bound.
+Completed design and performance investigations are recorded in
 [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md); [`docs/PERF_FINDINGS.md`](docs/PERF_FINDINGS.md) contains
 only performance ideas that have not yet been explored.
-
-All computations use exact bounded scalar values. A non-representable
-operation blocks or abandons that candidate rather than silently rounding it.
 
 ## Rust API
 
@@ -215,8 +254,12 @@ Options:
   --tick-budget <N>         Tick budget per solve (0 = unlimited)
   --output-format <fmt>     text (default) or json
   --clamp                   Add missing bounds and restrict wider bounds to [0,1]
+  --prooflog                Write ./<stem>.opb and a VeriPB proof ./<stem>.pbp
+  --learn-lsq               Learned rows plus the least-squares LP oracle
   -q, --quiet               Print only the lower bound value
 ```
+
+Run `vac-lp` with no input file to list every option.
 
 The binary accepts the supported CPLEX `.lp` and MPS subsets, including gzip and
 xz-compressed input. By default every variable must have explicit lower and
@@ -373,10 +416,17 @@ validator.
 cargo build                           # debug build
 cargo build --release                 # optimised build
 cargo test --workspace                # dyadic test suite
-cargo test --workspace --no-default-features  # rational test suite
+cargo test --workspace --no-default-features --features vac-api-fuzz/checker \
+    --target-dir target/rational      # rational (reference) test suite
 cargo clippy --workspace --lib --bins --tests -- -D warnings
-cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features \
+    --features vac-api-fuzz/checker --target-dir target/rational -- -D warnings
+./scripts/regression.sh [--rational]  # bound regression suite
 ```
+
+The default build is the dyadic backend; the rational reference backend always
+builds into `target/rational`, so `target/release` is always the dyadic build.
+`vac-lp --version` reports which backend a binary is.
 
 CI is configured in `.gitlab-ci.yml` (GitLab) and mirrored in
 `.github/workflows/ci.yml` (GitHub Actions). Both run lint, tests, benchmark
