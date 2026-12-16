@@ -77,9 +77,6 @@ in [`docs/ALGORITHM.md`](docs/ALGORITHM.md):
   LP relaxation optimum (§7.1–7.2). Optional cutting-planes conflict analysis,
   as in pseudo-Boolean solvers, learns rows when a conflict yields no LP
   direction, including rows over integer slack variables (§9.5–9.6).
-- **Single-pass chronological conflict analysis.** Reasons record a
-  chronological cutoff, so a direction is built in one reverse walk of the
-  trail without weakening (§8–9).
 - **A propagation engine.** A prioritized queue over propagator families (§7.4):
   bound consistency, single-row knapsack LP propagation (§7.2), guided replay
   of the previous successful propagation (§7.3), table propagation of cost

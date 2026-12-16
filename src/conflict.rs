@@ -1218,7 +1218,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         }
     }
 
-    // ── Single-pass chronological resolution ────────────────────────────────
+    // ── Resolution ──────────────────────────────────────────────────────────
     let nv = dir.coeff.len();
     buffers.prepare_for_conflict(matrix, nv);
     buffers.marked.clear();

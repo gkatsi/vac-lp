@@ -1313,7 +1313,7 @@ contribution of `-c_j / a_Ej` times `E`. Retaining the price would be necessary
 to validate the fixing itself or to reconstruct a different derived reason, but
 not for the current algebraic pivot.
 
-## 9. Single-Pass Chronological Conflict Analysis
+## 9. Conflict Analysis
 
 Conflict analysis starts with the conflicting row, oriented by `sigma = +1`
 for undershoot and LP-dual conflicts and `sigma = -1` for overshoot of an
@@ -1334,7 +1334,7 @@ The implemented traversal is:
 
 1. Mark the fixed assignments that can contribute to the conflicting row.
 2. Score the unmodified conflict row as an EPT candidate.
-3. Walk the trail suffix exactly once in reverse order.
+3. Walk the trail suffix in reverse order.
 4. Skip a variable if it is absent from the direction, its assignment does not
    damage the current coefficient sign, it is not marked as part of the clausal
    reason, or its reason constraint is blocked.
@@ -1359,43 +1359,18 @@ same-batch sibling is skipped when the reverse traversal reaches it. It is
 still *added* to the direction by the resolution that reaches it through some
 other row, where it stays as an ordinary leftover coefficient.
 
-Because the reverse traversal processes each trail position once and never
-resolves a sibling it has already passed, a single pass suffices: no row is
-ever revisited. The direction may therefore carry coefficients on later-fixed
-siblings; EPT handles them as ordinary variable breakpoints. Nothing is
-weakened away — the resolvent is the raw conic combination of the reason rows,
-which is also the least-relaxed (and so strongest) LP object.
+The direction may therefore carry coefficients on later-fixed siblings; EPT
+handles them as ordinary variable breakpoints.
 
-### 9.2 Why the Previous Analysis Was Cyclic
+### 9.2 No Weakening
 
-The previous reason representation stored only a constraint ID. Conflict
-analysis reconstructed the complete row from the current trail, not the state
-in which the propagation had occurred. A row that propagated several siblings
-could therefore introduce a sibling assigned later, including one already
-passed by the reverse iterator. Equality rows could also reintroduce one
-another's pivots.
-
-That implementation terminated by making repeated reverse-trail passes,
-allowing a source row at most once per pass, remembering siblings previously
-resolved through each row, and weakening those siblings on later reuse. The
-result was algebraically valid, but its explanation interpretation was hard to
-justify: a propagation could effectively be resolved using an assignment that
-did not exist when the propagation was made. Its stronger bounds on some
-instances depended on whichever direction this cyclic process happened to
-construct, rather than on a chronological implication argument.
-
-The cutoff design removes that ambiguity at the source: a reason references
-only the state in which its propagation occurred, so the reverse traversal is
-acyclic on its own, with no repair. Earlier revisions still weakened
-later-fixed siblings out of the resolvent (against the domain rows, with an
-exact-cancellation fast path). That weakening is now dropped entirely.
-Weakening only ever *relaxes* the direction — it replaces `a_k x_k` by a box
-bound — so the raw resolvent is the strongest LP object; corpus measurements
-confirmed it is never worse on the bound and slightly cheaper per iteration,
-and it refutes some infeasible box combinations weakening used to relax away.
-Later-fixed siblings simply stay in the direction as leftover coefficients
-(§9.1). The change is not trajectory preserving: VAC has no unique fixpoint, so
-individual bounds can move either way, but they remain valid and dual-certified.
+Nothing is weakened away: the resolvent is the raw conic combination of the
+reason rows. Weakening a later-fixed sibling out of it would replace `a_k x_k`
+by a box bound, which only relaxes the direction, so the raw resolvent is the
+strongest LP object the analysis can return. Corpus measurements found it never
+worse on the bound than a weakened resolvent and slightly cheaper per
+iteration, and it refutes some infeasible box combinations that weakening
+relaxes away.
 
 ### 9.3 Candidate Directions
 
@@ -1404,7 +1379,7 @@ direction can acquire earlier breakpoints or tighter slack caps than the raw
 conflict row. The solver therefore evaluates both:
 
 - the initial conflict direction
-- the direction after the single reverse traversal
+- the fully resolved direction
 
 A candidate must first *be* a direction: its margin (§9.4) must be above zero,
 which says some point of the box, with the crisp closure folded in, violates
@@ -1997,9 +1972,9 @@ is characterized by four algorithmic choices:
    variable machinery.
 2. Root bound propagation is part of the solving loop and is rerun when the
    reduced-cost-fixed set grows.
-3. Propagated reasons record a chronological cutoff, so conflict analysis is a
-   single reverse traversal with no weakening: a later-fixed sibling is never
-   resolved and simply remains in the direction as a leftover coefficient.
+3. Conflict analysis does not weaken: a sibling fixed after its reason's
+   cutoff is never resolved and remains in the direction as a leftover
+   coefficient.
 4. Arithmetic representability failures on variable updates are handled by
    abandoning the EPT and suppressing the offending variables via
    `rounding_zero`.
