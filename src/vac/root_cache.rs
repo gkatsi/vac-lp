@@ -756,18 +756,18 @@ impl RootClosureCache {
             // The closure is built afresh: every row's range is taken again.
             self.root_range.clear();
             self.unblocked_rows.clear();
-            // Build in two phases: the rows alone first, then the fixings over
-            // that closure. The first phase's literals are the root closure
-            // C(0), forced independently of any reduced-cost fixing; the proof
-            // log attributes them to the first fixing group (prefix 0), the
-            // rest to the current prefix. Both runs, logged or not, build the
-            // same way, so logging cannot change what propagation sees.
-            let seeded_at_once = self.pure_lp || rc_fixed.is_empty();
-            let mut conflict = rebuild_BC_closure(
+            // Seed every fixing made so far and propagate the rows once. The
+            // fixings are already in the proof (their groups were logged when
+            // they were made, before any propagation), so every literal this
+            // forces follows by unit propagation from the rows and those
+            // fixings: it is logged at the current fixing count, after the last
+            // of those groups. Logged even on conflict: the literals forced
+            // before it are valid units the infeasibility proof still uses.
+            let conflict = rebuild_BC_closure(
                 &folded_problem,
                 rc,
                 ticks,
-                if seeded_at_once { rc_fixed } else { &[] },
+                rc_fixed,
                 &mut self.root_trail,
                 &mut self.root_slack,
                 &mut self.queue,
@@ -776,35 +776,6 @@ impl RootClosureCache {
                 groups,
             )
             .is_some();
-            if !seeded_at_once && !conflict {
-                if self.collect_bc {
-                    log_bc_forced(
-                        &self.root_trail,
-                        &mut self.bc_log,
-                        &mut self.bc_logged,
-                        0,
-                        0,
-                    );
-                }
-                conflict = extend_BC_closure(
-                    &folded_problem,
-                    rc,
-                    ticks,
-                    rc_fixed,
-                    self.folded_matrix.num_constraints(),
-                    std::iter::empty(),
-                    &mut self.root_trail,
-                    &mut self.root_slack,
-                    &mut self.queue,
-                    &mut self.propagation_buffers,
-                    groups,
-                )
-                .is_some();
-            }
-            // Log BC facts forced by the seed prefix (dedup skips C(0), logged
-            // above at prefix 0); attributed to the current rc-fixed prefix. Logged
-            // even on conflict: the pre-conflict forced literals are valid units the
-            // Infeasible proof's group `pol`s still fold.
             if self.collect_bc {
                 log_bc_forced(
                     &self.root_trail,
