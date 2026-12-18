@@ -273,6 +273,12 @@ pub mod bridge {
         /// Current lower bound δ_∅.
         fn lower_bound(self: &Solver) -> RationalFfi;
 
+        /// Whether `lower_bound` (and a solve's reported bound) is the exact
+        /// value of the dual the solver holds. It is not when that value
+        /// does not fit the `i64` rational and was rounded down: the
+        /// exported dual then proves a higher bound than the one reported.
+        fn bound_is_exact(self: &Solver) -> bool;
+
         /// Read-only access to ordinary model rows. `constraint_id(index)` maps
         /// the dense enumeration index to the stable public ID consumed by all
         /// row accessors and `dual_multiplier`.
@@ -729,6 +735,10 @@ impl Solver {
             num: *r.numer(),
             den: *r.denom(),
         }
+    }
+
+    pub fn bound_is_exact(&self) -> bool {
+        self.inner.bound_is_exact()
     }
 
     pub fn num_variables(&self) -> usize {

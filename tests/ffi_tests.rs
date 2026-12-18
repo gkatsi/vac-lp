@@ -28,7 +28,7 @@ fn ffi_rational(value: vac_lp::ffi::RationalFfi) -> Rational {
     Rational::new(value.num, value.den)
 }
 
-fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Rational) {
+fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Rational, bool) {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
     let mut public_rows = Vec::new();
@@ -93,7 +93,12 @@ fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Ration
         reconstructed += slack.min(Rational::from(0));
     }
 
-    (result.stop_reason, reported, reconstructed)
+    (
+        result.stop_reason,
+        reported,
+        reconstructed,
+        solver.bound_is_exact(),
+    )
 }
 
 // ── worked example ──────────────────────────────────────────────────────────
@@ -112,6 +117,32 @@ fn worked_example_lower_bound_is_one() {
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     assert_eq!(result.lower_bound_num, 1);
     assert_eq!(result.lower_bound_den, 1);
+    assert!(solver.bound_is_exact());
+}
+
+#[test]
+fn bound_that_does_not_fit_is_rounded_down_and_flagged_inexact() {
+    // A triangle of pairwise covering rows over weight 3 has bound 9/2.
+    // A free variable with objective -s shifts the reported bound by -s,
+    // and with s = 2^62 + 2^61 the exact 9/2 - s has a numerator outside
+    // i64. The bound is floored to denominator 1 and flagged inexact; the
+    // dual itself still proves 9/2 - s.
+    let s = (1i64 << 62) + (1i64 << 61);
+    let mut solver = new_solver(&default_config());
+    let x: Vec<u32> = (0..3).map(|_| add_var!(solver, 3)).collect();
+    for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+        solver
+            .add_constraint(&[x[a], x[b]], &[1, 1], 1, false)
+            .unwrap();
+    }
+    add_var!(solver, -s);
+    let result = solver.solve();
+    assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
+    assert!(!solver.bound_is_exact());
+    assert_eq!(result.lower_bound_den, 1);
+    assert_eq!(result.lower_bound_num, 4 - s);
+    let lb = solver.lower_bound();
+    assert_eq!((lb.num, lb.den), (4 - s, 1));
 }
 
 #[test]
@@ -295,16 +326,24 @@ fn fixture_bounds_match_duals_exported_through_rust_api() {
         let input = std::fs::read_to_string(&path).unwrap();
         let (model, _) = parse_cli_input(&input, detect_input_format(&path), true)
             .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()));
-        let (status, reported, reconstructed) = solve_model_through_rust_api(&model);
+        let (status, reported, reconstructed, exact) = solve_model_through_rust_api(&model);
         if status == SolveStatus::Infeasible {
             continue;
         }
-        assert_eq!(
-            reported,
-            reconstructed,
-            "Rust API dual mismatch for {}",
-            path.display()
-        );
+        if exact {
+            assert_eq!(
+                reported,
+                reconstructed,
+                "Rust API dual mismatch for {}",
+                path.display()
+            );
+        } else {
+            assert!(
+                reported <= reconstructed,
+                "Rust API rounded bound exceeds its dual for {}",
+                path.display()
+            );
+        }
     }
 }
 

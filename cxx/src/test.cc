@@ -173,6 +173,7 @@ static void test_accessors() {
     RationalFfi lb = solver->lower_bound();
     assert(lb.den > 0);
     assert(lb.num >= 0);
+    assert(solver->bound_is_exact());
 
     // reduced_cost denominators must be positive
     RationalFfi rc0 = solver->reduced_cost(x0, false);

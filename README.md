@@ -207,7 +207,10 @@ auto result = solver->solve();
 if (result.stop_reason == vac_lp::SolveStatus::VACConsistent) {
     // The solver converged.
 }
-// result.lower_bound_num / result.lower_bound_den: the dual bound
+// result.lower_bound_num / result.lower_bound_den: the dual bound.
+// If it does not fit the i64 rational it is rounded down, and
+// solver->bound_is_exact() is false: the exported dual then proves a
+// higher bound than the one reported.
 ```
 
 The static library is built automatically by Cargo: `target/debug/libvac_lp.a` (or
