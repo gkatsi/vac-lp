@@ -5,7 +5,8 @@ written, parts have been built: the Farkas oracle LP (§1.3, as a diagnostic),
 the propagator layer and WCSP tables (§3), rows from nested supports (§7), and
 integer conflict analysis with learned rows (§2.1; ALGORITHM.md §9.5). §8
 records the directions discussed after learned rows landed, and supersedes
-the order of §6. The purpose is to record what each direction would entail,
+the order of §6. §9 (2026-12-18) asks what the least-squares oracle can say
+about an infeasible LP relaxation. The purpose is to record what each direction would entail,
 which questions decide its value, and the order in which to attack them.
 `ALGORITHM.md` is the reference for the solver as it stands; this document
 assumes it.
@@ -1269,3 +1270,143 @@ future work:
    oracle at a stall remain.
 
 Speed of propagation is in `PERF_FINDINGS.md`.
+
+## 9. An infeasible LP relaxation and the least-squares oracle (2026-12-18)
+
+Design discussion; nothing here is built. The least-squares oracle
+(ALGORITHM.md §6.6) only ever sees the restricted LP at some `theta`. This
+section asks what it can tell us about the original LP relaxation (the model's
+rows, learned rows and the crisp closure, every free column in `[0, 1]`), and
+in particular whether it can prove that relaxation infeasible, instead of
+the bound climbing to the objective's range (ALGORITHM.md §6.5).
+
+### 9.1 What infeasibility of the original LP implies
+
+- **Every restricted LP is infeasible.** The restricted LP is the original
+  plus constraints: the fixings at the cheap value and the allowance `<=`
+  sides. So a certificate exists at every `theta`, and the distance the
+  oracle minimises is bounded below at every `theta`: `d(theta) >= d0 > 0`,
+  `d0` the weighted distance from `b` to `{A x - s : x in [0,1], s >= 0}`.
+- **Better conditioned, not necessarily cheap.** The oracle never meets a
+  residual heading for zero (q towards −∞); its projected residual becomes a
+  certificate once the iterate is within about `d0` of the minimiser.
+  Coordinate descent still converges linearly at a rate set by the
+  conditioning, so a barely infeasible LP (small `d0`) takes many passes,
+  and the `2^20` rounding can destroy a certificate with a thin margin. Both
+  cost ticks, never soundness.
+- **The bound climbs in capped steps.** The oracle returns the least-norm
+  certificate of the *restricted* LP. It may rely on fixed columns or put
+  negative weight on a `<=` side, and its step is then capped by those
+  columns' reduced costs or by `p / |lambda|`. The dual is unbounded, but the
+  solver climbs it one capped step at a time, as F∅IC cycles in §6.5 of
+  ALGORITHM.md.
+
+### 9.2 The exact test already exists
+
+A row combination `y` proves the LP relaxation infeasible if its weights are
+nonnegative on every inequality row (negative only on equalities; allowance
+sides are not constraints of the original) and
+
+    y·b − Σ_j max(0, y·a_j) > 0,
+
+every column free in its box. That is the slope past the last breakpoint with
+no hard cap, and the step computation already returns *infeasible* in exactly
+that case (ALGORITHM.md §10). A direction from a Farkas certificate of the
+original LP therefore already ends the solve; what is missing is a way to make
+the oracle produce one.
+
+**A call on the unrestricted LP.** One least-squares call with no `theta`
+fixings and no `<=` sides, the crisp closure still fixed (it is sound integer
+reasoning; the result still proves no 0/1 point feasible). It depends neither
+on the dual state nor on `theta`, so one call, warm-started from call to
+call, suffices; it could be a top rung of the stall ladder at `theta = ∞`.
+If its residual survives the exact rebuild and margin test, the step returns
+infeasible. If the LP is feasible, the residual heads for zero and the
+least-squares stop ends the call at pass 30, about 30 passes over the whole
+matrix. The test is one-sided: least squares in floating point can never
+prove feasibility, and does not need to.
+
+To check before relying on it: that the step's *infeasible* outcome is proof
+logged (a weighted sum of rows and literal axioms whose right-hand side
+exceeds the sum of its positive coefficients); and that the instances it
+targets exist — many infeasible 0/1 problems (pigeonhole) have a feasible LP
+relaxation, where the oracle cannot help with infeasibility at all.
+
+### 9.3 Feasibility: the least-squares stop says more than it is used for
+
+Every restricted LP is contained in the original, so a feasible restricted LP
+at *any* `theta` makes the original LP (with the closure) feasible, and LP
+feasibility of the original follows.
+
+- **Static information.** Once any call of the solve heads for a zero
+  residual, the unrestricted call cannot help, until the problem changes.
+  Learned rows and growth of the closure are integer reasoning and can make
+  the LP infeasible later, so the flag resets when a row is learned or the
+  closure grows.
+- **A heuristic, not a proof.** q compares a lower bound on the distance with
+  an upper bound; a very negative q early can also come from slow
+  convergence on a barely infeasible LP. A firmer floating-point test: a call
+  that ends with `‖R‖` small relative to `‖b‖` leaves an `x` that, with the
+  fixed columns at their values, is a near-feasible point of the original;
+  its worst row violation costs O(entries).
+- **An incumbent settles it.** Any 0/1 solution found during the solve makes
+  the original LP feasible.
+
+### 9.4 Signals of an infeasible original LP
+
+**How much of a restricted certificate depends on the restriction.** For the
+ray `y` of a restricted call, the margin on the original splits exactly:
+
+    m_orig(y) = m_restr(y)
+              − Σ_{fixed j} [ max(0, y·a_j) − (y·a_j)·v_j ]   (fixings against y)
+              − Σ_{inequality r, y_r < 0} |y_r|·u_r            (allowance used)
+
+Each term is nonnegative, and zero where the column is fixed at the value `y`
+would choose anyway, or where the row takes no negative weight. `m_orig > 0`
+is the case of §9.2. Otherwise the share `m_orig / m_restr`, and the number
+of fixed columns with a nonzero term, measure how far `y` is from an original
+certificate; when only a few fixings stand in the way, a call that frees just
+those columns, warm-started from this one, is cheap. The step's breakpoints
+are exactly the per-column terms, and the slope past the last one is `m_orig`
+less any hard caps: it is the sum of the breakpoint deltas, available even
+where the sweep stops early.
+
+**The restriction moves towards the recession direction.** This is the
+strongest signal. With an infeasible LP the dual is unbounded, and as the
+bound climbs the multipliers grow along a recession direction `y*`, the
+original's Farkas ray. Then `rc_j ≈ c_j − y·a_j` grows large for the columns
+with `y*·a_j ≠ 0`, with the sign that fixes them at the value maximising
+`y*·a_j·x_j`: the fixings that cost `y*` nothing. The restriction drifts
+towards one in which `y*` is a restricted certificate, and the share above
+rises towards 1 over successive stalls. Observable:
+
+- `m_orig / m_restr` rising from stall to stall;
+- rays at successive stalls pointing the same way (high cosine, stable
+  support);
+- the bound's gains per step not shrinking: near a finite optimum they decay,
+  under an unbounded dual they stay roughly constant (the fixed gain per
+  cycle of ALGORITHM.md §6.5);
+- the multipliers growing roughly in proportion, the bound heading for the
+  objective's range.
+
+**Distance across the stall ladder.** With the dual state fixed, a larger
+`theta` fixes fewer columns and widens the allowances, so the restricted
+feasible set grows and `d(theta)` does not increase with `theta`. The top
+rung (the largest reduced cost) is the ladder's closest approach to the
+original. If even that rung converges fast (q towards 1) to a clearly
+positive `‖R‖`, the original is likely infeasible; if its `‖R‖` heads for
+zero, the rung is feasible, and so is the original (§9.3).
+
+### 9.5 A policy, and the measurement that decides it
+
+- Never run the unrestricted call after a call of the solve has headed for a
+  zero residual, until a row is learned or the closure grows.
+- Run it when the last ray's `m_orig / m_restr` is high or rising, or when
+  successive rays are stable and the gains do not decay.
+- Warm-start it from the restricted call's `x`, the newly freed columns at
+  their fixed values: when the share is high it starts next to a
+  certificate.
+
+The measurement: the per-stall trace of `m_orig / m_restr` and of the ray
+cosine, on instances whose LP relaxation is infeasible against feasible ones.
+The oracle log may already hold most of the inputs.
