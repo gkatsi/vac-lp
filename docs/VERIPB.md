@@ -77,6 +77,8 @@ is derived for the clamped objective and lifted to the real one by
 `(eff_k − obj_k)·(~x_k ≥ 0)` for a negative one. The second costs
 `eff_k − obj_k` on the right-hand side, the difference between the two
 objectives' constants, so the lifted bound is the one the solver reports.
+A clamped column is also fixed, by a group with every row multiplier 0: the
+cutoff alone rules its literal out.
 
 The final bound `pol` prices the complement axiom (`~x_k`) for a negative
 `obj_k`. The conclusion bound is stated on the original objective.

@@ -27,8 +27,9 @@ description.
 - **Certification**: `--prooflog` writes a VeriPB proof of the reported bound.
 - **Incrementality**: `add_variable`, `add_constraint`, `decompose_slack` and a
   tighter upper bound all keep the dual state, and the next solve continues from
-  it. Two cases can lose bound: a decomposition while learned rows are held, and
-  an upper bound below some column's cost, which clamps that cost. Repeated `solve()` calls are idempotent
+  it. Two cases can lose bound: a decomposition while learned rows are held, and,
+  in pure-LP mode or with a fractional bound, an upper bound below some column's
+  cost, which clamps that cost. Repeated `solve()` calls are idempotent
   once VAC-consistent.
 - **Determinism**: budgets use abstract ticks rather than wall-clock time, so a
   fixed binary follows the same budgeted trajectory across runs.

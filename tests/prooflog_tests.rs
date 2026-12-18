@@ -1353,6 +1353,32 @@ fn prooflog_fixings_made_before_a_decomposition_verify() {
     );
 }
 
+/// A cutoff below a column's cost fixes the column by the objective alone. The
+/// bound then rests on that fixing: the row charges the column more than the
+/// cutoff.
+#[test]
+fn prooflog_a_cutoff_that_clamps_a_cost_verifies() {
+    for (cost, coefficient, rhs, least) in [(26, 3, 1, 0), (-26, -3, -2, -26)] {
+        let mut s = Solver::new();
+        s.set_collect_certificate(true);
+        let priced = add_var(&mut s, cost);
+        let z = add_var(&mut s, 5);
+        s.add_constraint(&[(priced, coefficient), (z, 1)], rhs, false)
+            .unwrap();
+        s.solve();
+        assert_eq!(s.lower_bound(), r(least + 5));
+
+        s.set_upper_bound(r(least + 10));
+        s.solve();
+        assert_eq!(s.lower_bound(), r(least + 5), "cost {cost}");
+        assert!(s.fixed_literals().contains(&(priced, cost < 0)));
+        let (opb, pbp, _) = write_proof(&s);
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "veripb must verify:\n{opb}\n{pbp}");
+        }
+    }
+}
+
 /// A cutoff supplied on its own retires the solution that justified the last
 /// one: that solution was worth at least as much as the old bound, so it cannot
 /// justify a tighter one.

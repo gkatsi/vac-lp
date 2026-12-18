@@ -301,7 +301,7 @@ impl CertLog {
     ///
     /// When the solve streams its proof, the group is written to it here, from
     /// the live dual over `matrix` (the solve's rows, learned ones included).
-    pub(super) fn record(
+    pub(crate) fn record(
         &mut self,
         rc: &mut ReducedCosts,
         matrix: &ConstraintMatrix,

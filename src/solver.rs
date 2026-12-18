@@ -1714,6 +1714,7 @@ impl Solver {
             crate::trace_scope!("effective_objective");
             crate::mem_built!("solve: effective objective", self.effective_objective())
         };
+        let priced_out = self.fix_priced_out(&effective_obj);
         {
             crate::trace_scope!("warm_start_revalidate");
             self.revalidate_warm_start_if_needed(&effective_obj, &mut ticks);
@@ -1864,6 +1865,19 @@ impl Solver {
                 self.collect_certificate || self.proof_tracer.is_some(),
             )
         );
+        if !priced_out.is_empty() {
+            // Their certificate is the objective alone: every row multiplier 0.
+            rc_fixed.extend(priced_out);
+            let mut objective_dual = ReducedCosts::new_with_ceiling(
+                &effective_obj,
+                self.matrix.num_constraints(),
+                objective_ceiling.map(from_r),
+            );
+            for &(var, value) in &self.fixed_literals {
+                objective_dual.materialize_fixing(var, value);
+            }
+            cert.record(&mut objective_dual, &self.matrix, &rc_fixed);
+        }
         let problem = Problem {
             matrix: &self.matrix,
             var_index: &var_index,
@@ -3916,6 +3930,41 @@ impl Solver {
         self.unit_row_for_var.fill([NO_ROW; 2]);
     }
 
+    /// Fix the columns whose cost alone reaches the cutoff, before the rebuild
+    /// prices them at the clamped cost: no better solution pays that cost.
+    /// What their multipliers then charge above it goes to the unit row, so
+    /// the bound keeps it. Returns the fixings, for the caller to certify.
+    ///
+    /// Without a rebuild there is no excess to move, and the solve's own scan
+    /// finds such columns. Pure-LP mode fixes nothing. A fractional cutoff
+    /// clamps to its floor, which does not reach it, and so fixes nothing here.
+    fn fix_priced_out(&mut self, effective_obj: &[i64]) -> Vec<(VarId, bool)> {
+        let Some(ceiling) = self.objective_ceiling() else {
+            return Vec::new();
+        };
+        if !self.warm_start_dirty || self.pure_lp {
+            return Vec::new();
+        }
+        let mut rc_fixed = vec![false; self.obj.len()];
+        for &(var, _) in &self.fixed_literals {
+            rc_fixed[var.0 as usize] = true;
+        }
+        let mut fixings = Vec::new();
+        for (j, (&cost, &effective)) in self.obj.iter().zip(effective_obj).enumerate() {
+            if cost == effective || rc_fixed[j] || Rational::from(effective.abs()) < ceiling {
+                continue;
+            }
+            let (var, value) = (VarId(j as u32), cost < 0);
+            // A column propagation forced to the other value is recorded all
+            // the same: the closure then finds the conflict.
+            if self.rc.fixed_value(var) != Some(value) {
+                self.rc.materialize_fixing(var, value);
+                fixings.push((var, value));
+            }
+        }
+        fixings
+    }
+
     fn revalidate_warm_start_if_needed(&mut self, effective_obj: &[i64], ticks: &mut TickCounter) {
         if !self.warm_start_dirty {
             return;
@@ -4301,6 +4350,36 @@ mod warm_start_tests {
             assert_eq!(s.fixed_literals(), fixed, "{name}");
             s.solve();
             assert!(s.lower_bound() >= before.bound, "{name}, solved");
+        }
+    }
+
+    /// `priced` costs 26, or -26 with its literals swapped, and carries 3·5 of
+    /// the row's multiplier; `z` costs 5. The bound is 5 above the least
+    /// objective, and the cutoff 10 above it clamps the cost of `priced` below
+    /// what it carries. Fixing `priced` keeps the bound.
+    #[test]
+    fn a_cutoff_that_clamps_a_cost_keeps_the_bound() {
+        for negative in [false, true] {
+            let mut s = Solver::new();
+            let (cost, coefficient, rhs, least) = if negative {
+                (-26, -3, -2, -26)
+            } else {
+                (26, 3, 1, 0)
+            };
+            let priced = s.add_variable(cost).unwrap();
+            let z = s.add_variable(5).unwrap();
+            s.add_constraint(&[(priced, coefficient), (z, 1)], rhs, false)
+                .unwrap();
+            s.rc.set_rc_slack(ConstraintId(0), ActiveScalar::from(5));
+            revalidate_warm_start(&mut s);
+            assert_eq!(s.lower_bound(), r(least + 5));
+
+            s.set_upper_bound(r(least + 10));
+            let effective_obj = s.effective_objective();
+            assert_eq!(s.fix_priced_out(&effective_obj), [(priced, negative)]);
+            s.revalidate_warm_start_if_needed(&effective_obj, &mut TickCounter::new(u64::MAX));
+            assert_eq!(s.lower_bound(), r(least + 5), "cost {cost}");
+            assert_eq!(s.rc.unit_multiplier(priced), Some(ActiveScalar::from(5)));
         }
     }
 

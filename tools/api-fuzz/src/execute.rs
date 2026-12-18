@@ -503,16 +503,20 @@ fn run_actions(
 /// before. A solve starts from the dual the last one ended with and its bound
 /// only accumulates, so this is a floor for what the next solve reports.
 ///
-/// Two actions may lose some of it. A modified row can be weaker than it was,
-/// and a cutoff below a column's cost clamps that cost, so the same dual
-/// prices a smaller objective (`docs/OPEN_THREADS.md`, "A cutoff that clamps
-/// the objective can lower the bound"). A decomposition keeps the dual only
+/// Two actions may lose some of it. A modified row can be weaker than it was.
+/// A cutoff below a column's cost clamps that cost, so the same dual prices a
+/// smaller objective; the solver fixes the column to make up for it, except in
+/// pure-LP mode, which fixes nothing. A decomposition keeps the dual only
 /// while no row is learned, which no program asks for. A column of negative
 /// cost moves the bound by that cost. `model` is the one after `action`.
 fn carry_bound(bound: Rational, action: &TraceRecord, model: &ModelState) -> Option<Rational> {
     match action {
         TraceRecord::ModifyConstraint { .. } => None,
-        TraceRecord::SetUpperBound { .. } if model.cutoff_clamps_the_objective() => None,
+        TraceRecord::SetUpperBound { .. }
+            if model.pure_lp && model.cutoff_clamps_the_objective() =>
+        {
+            None
+        }
         TraceRecord::AddVariable { objective, .. } if *objective < 0 => {
             checked_add_wide(bound, Rational::from(*objective))
         }

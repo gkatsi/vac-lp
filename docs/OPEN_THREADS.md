@@ -740,21 +740,6 @@ such failures, and check their proofs.
   model can be folded in place (one matrix instead of the original and the
   folded copy; see "Memory on very large MaxSAT instances").
 
-### A cutoff that clamps the objective can lower the bound
-- **Status:** found 2026-12-18 by the fuzzer's bound check across edits; not
-  started.
-- **What:** `set_upper_bound` clamps every objective coefficient to the cutoff
-  (`effective_objective`). When it clamps one further, the same multipliers
-  can over-price that column, and the excess comes off the bound. Sound, but
-  the next solve can start, and within a budget end, below the last one.
-- **Evidence:** API fuzzer, seeds 127, 914, 1473 and 1772 under 500 ticks per
-  solve: bound 15 to 12, 8/19 to 0, 2 to 1, 4 to 0. `carry_bound` in
-  `tools/api-fuzz` exempts these cutoffs; drop the exemption with the fix.
-- **Next:** a column that costs the cutoff or more is 0 in any better
-  solution. Fix it before the rebuild, with the objective alone as its
-  certificate: the rebuild then moves the excess to its unit row, which
-  costs nothing. A negative cost fixes its column to 1 likewise.
-
 ### Weights of 2^61 and more stall without a word
 - **Status:** diagnosed 2026-12-17, not started. The bound is sound but weak.
 - **What:** a step that would push a reduced cost past

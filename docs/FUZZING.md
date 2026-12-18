@@ -535,8 +535,8 @@ Some same-history properties remain strong oracles. Repeating `solve` with no
 intervening state change must not decrease the lower bound. Nor may a solve
 after added rows or columns, a decomposition or a tighter upper bound: these
 keep the dual (`carry_bound` in `execute.rs`, checked since 2026-12-18). The
-exceptions are a modified row, and an upper bound below some column's cost,
-which clamps that cost. A column of negative cost moves the floor by its cost.
+exceptions are a modified row, and, in pure-LP mode, an upper bound below some
+column's cost, which clamps that cost. A column of negative cost moves the floor by its cost.
 
 ### 5.5 Cross-backend validation
 
