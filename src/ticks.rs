@@ -325,22 +325,15 @@ pub mod costs {
     //
     // Run once per `solve()` when the model has been edited since the last one.
     // It rebuilds the dual from the stored row multipliers in wide rational
-    // arithmetic and then re-prices every row against a knapsack relaxation.
-    // The knapsack calls charged a *discarded* counter until now, so this whole
-    // phase — 13.3 ms of `problem.lp --upper-bound 200000`, 429 ns/tick — was
-    // outside every budget while still emitting trace events.
+    // arithmetic.
 
     /// Warm-start dual rebuild: α per matrix entry visited, for **one** pass.
-    /// Both sites charge it separately — the multiplier accumulation into
-    /// `signed` and the knapsack's per-row candidate build — because each
-    /// performs one wide-rational multiply-add per entry.
     ///
-    /// Fitted on the accumulation walk, which isolates it: 323,505 entries in
+    /// Fitted on the accumulation walk: 323,505 entries in
     /// 7.30/9.24/8.96 ms over three runs, a median 27.7 ns each. That is an
     /// order above `PROP_ALPHA`'s row scan because every entry costs a
     /// `Rational` multiply and add — gcd normalization, not a machine word —
-    /// and lands in `signed` by a scattered write. The candidate build rides
-    /// along on 631 of those entries, 0.2% of the constant's traffic.
+    /// and lands in `signed` by a scattered write.
     pub const WARM_START_ROW_ALPHA: u64 = 27;
     /// Warm-start per-variable pass: α per variable per pass over `signed`.
     /// Three passes run (unit rows, objective, ceiling transfer) and are
@@ -364,8 +357,7 @@ pub mod costs {
     /// Charged up front for the whole scan although a sign-infeasible row can
     /// end it early. Like `CA_TRAIL_SCAN_ALPHA`, this approximates a bounded
     /// loop that normally runs to completion, rather than billing for a
-    /// distinct expensive phase that is frequently skipped — the knapsack loop
-    /// below is the latter and charges per row.
+    /// distinct expensive phase that is frequently skipped.
     pub const WARM_START_SIGN_ALPHA: u64 = 1;
 
     /// Working-trail rollback: α per literal popped off the propagated suffix.

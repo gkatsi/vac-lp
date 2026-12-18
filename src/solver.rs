@@ -22,7 +22,6 @@ use crate::cuts::{
     PendingRow, Placement, ProofTracer, RowRef,
 };
 use crate::dyadic::is_dyadic;
-use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
 use crate::nested::{DetectLimits, NestedRows};
 use crate::propagator::Propagators;
@@ -3702,11 +3701,14 @@ impl Solver {
             },
         );
 
-        // Set the inherited dual on the order vars.
+        // The row keeps its multiplier `y`, now that of the equality: δ_∅ and
+        // the reduced costs of the row's own variables include it. Each order
+        // variable is in the row with coefficient -1, so it takes the slack's
+        // whole reduced cost. The chain rows start at 0, and so do the excess
+        // variables.
         for &ov in &order_vars {
             self.rc.set_signed(ov, -old_rc_slack);
         }
-        self.rc.set_rc_slack(internal_c, ActiveScalar::from(0));
 
         Ok((order_vars, excess_vars))
     }
@@ -3961,7 +3963,8 @@ impl Solver {
         let num_constraints = self.matrix.num_constraints();
         let num_vars = effective_obj.len() as u64;
 
-        // Sign-feasibility is necessary but not sufficient.
+        // An inequality's multiplier must be non-negative. This is all that
+        // dual feasibility asks; the reduced costs are recomputed below.
         {
             crate::trace_scope!("warm_start_sign_scan");
             let nc = num_constraints as u64;
@@ -4072,47 +4075,6 @@ impl Solver {
             unit_updates
         };
 
-        // Keep a warm start only if every current multiplier is still within
-        // the row price that F∅IC would accept. F∅IC can raise multipliers,
-        // never lower them.
-        crate::trace_scope!("warm_start_knapsack_check");
-        let mut vars = Vec::new();
-        for i_raw in 0..num_constraints {
-            let i = ConstraintId(i_raw as u32);
-            // Charged per row, not once for the whole matrix: the loop returns
-            // on the first row whose multiplier the knapsack will not price, so
-            // an up-front charge over `nnz` would bill for rows never reached.
-            let row_len = self.matrix.row_len(i) as u64;
-            charge_span!(
-                ticks,
-                WARM_START_ROW_ALPHA * row_len,
-                "warm_start_knapsack_setup",
-                items = row_len
-            );
-            vars.clear();
-            for (j, a_j) in self.matrix.row(i) {
-                let c_j = checked_mul_wide(signed[j.0 as usize], Rational::from(-1))?;
-                vars.push(KnapsackVar {
-                    id: j,
-                    a_j,
-                    c_j: from_r(c_j),
-                });
-            }
-            let kr = solve_knapsack(
-                &vars,
-                if self.matrix.is_equality(i) {
-                    None
-                } else {
-                    Some(self.rc.rc_slack(i))
-                },
-                ActiveScalar::from(self.matrix.rhs(i)),
-                ticks,
-            );
-            if kr.step < ActiveScalar::from(0) {
-                return None;
-            }
-        }
-
         for s in &signed {
             if *s > zero {
                 let neg_rc0 = checked_mul_wide(*s, Rational::from(-1))?;
@@ -4133,6 +4095,14 @@ impl Solver {
             .try_fold(rzero(), |sum, &c| checked_add_wide(sum, Rational::from(c)))?;
         let complement_offset = checked_mul_wide(effective_negative_sum, Rational::from(-1))?;
         delta_zero = checked_add_wide(delta_zero, complement_offset)?;
+
+        // Multipliers of the right sign are a valid dual whatever the rows now
+        // say, so the rebuilt bound is sound. An edited row can make it worse
+        // than no dual at all, though, and F∅IC never lowers a multiplier to
+        // repair it: start afresh then.
+        if delta_zero < zero {
+            return None;
+        }
 
         for (j, multiplier) in unit_updates {
             self.rc.set_unit_multiplier(j, multiplier);
@@ -4180,6 +4150,84 @@ impl Solver {
 impl Default for Solver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod warm_start_tests {
+    use super::*;
+    use crate::rational::r;
+
+    fn revalidate_warm_start(s: &mut Solver) {
+        let effective_obj = s.effective_objective();
+        assert!(s.warm_start_dirty);
+        s.revalidate_warm_start_if_needed(&effective_obj, &mut TickCounter::new(u64::MAX));
+    }
+
+    /// A decomposition leaves the same dual behind: the row's multiplier, the
+    /// reduced costs and the bound, both at once and after the rebuild.
+    #[test]
+    fn decompose_slack_keeps_the_dual() {
+        let mut s = Solver::new();
+        let x: Vec<_> = (0..3).map(|_| s.add_variable(2).unwrap()).collect();
+        let rows: Vec<_> = [(0, 1), (1, 2), (0, 2)]
+            .iter()
+            .map(|&(a, b)| s.add_constraint(&[(x[a], 1), (x[b], 1)], 1, false).unwrap())
+            .collect();
+        s.solve();
+        let bound = s.lower_bound();
+        let costs: Vec<_> = x.iter().map(|&v| s.rc.rc_signed(v)).collect();
+        let duals: Vec<_> = rows.iter().map(|&c| s.dual_multiplier(c)).collect();
+        assert!(duals.iter().any(|&y| y > r(0)));
+
+        for (&c, &y) in rows.iter().zip(&duals) {
+            let (order, excess) = s.decompose_slack(c, 1).unwrap();
+            assert!(excess.is_empty());
+            for rebuilt in [false, true] {
+                if rebuilt {
+                    revalidate_warm_start(&mut s);
+                }
+                assert_eq!(s.lower_bound(), bound);
+                assert_eq!(s.dual_multiplier(c), y);
+                assert_eq!(to_r(s.rc.rc_signed(order[0])), -y);
+                for (&v, &cost) in x.iter().zip(&costs) {
+                    assert_eq!(s.rc.rc_signed(v), cost);
+                }
+            }
+        }
+    }
+
+    /// A multiplier above its row's optimum is still a valid dual, and the
+    /// solver's own steps leave such rows: the rebuild must keep it.
+    #[test]
+    fn warm_start_keeps_a_multiplier_above_the_row_optimum() {
+        let mut s = Solver::new();
+        let x = s.add_variable(2).unwrap();
+        let y = s.add_variable(3).unwrap();
+        let c = s.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
+        // 4·1 − (4 − 2) − (4 − 3) = 1, where a multiplier of 2 gives 2.
+        s.rc.set_rc_slack(ConstraintId(0), ActiveScalar::from(4));
+        s.warm_start_dirty = true;
+        revalidate_warm_start(&mut s);
+        assert_eq!(s.dual_multiplier(c), r(4));
+        assert_eq!(s.lower_bound(), r(1));
+    }
+
+    /// An edit can leave a dual that is valid but worse than none.
+    #[test]
+    fn warm_start_drops_a_dual_worse_than_none() {
+        let mut s = Solver::new();
+        let x = s.add_variable(10).unwrap();
+        let y = s.add_variable(10).unwrap();
+        let c = s.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
+        s.solve();
+        assert_eq!(s.lower_bound(), r(10));
+
+        s.modify_constraint(c, &[(x, 1), (y, -5)], -5, false)
+            .unwrap();
+        revalidate_warm_start(&mut s);
+        assert_eq!(s.dual_multiplier(c), r(0));
+        assert_eq!(s.lower_bound(), r(0));
     }
 }
 

@@ -140,11 +140,11 @@ approximating a bounded loop that usually runs to completion, and billing for a
 distinct expensive phase that is frequently skipped. When in doubt, give the
 skippable phase its own charge point and its own scope.
 
-`WARM_START_SIGN_ALPHA` is charged the same way for the same reason. Its
-neighbour is the counter-example: the warm-start knapsack loop charges **per
-row**, because it returns on the first row the relaxation will not price and on
-`problem.lp` reaches 14 rows of 7033 — an up-front `nnz` charge would have
-billed 500× the work performed (*Item 7: the three re-fits*).
+`WARM_START_SIGN_ALPHA` is charged the same way for the same reason. The
+counter-example was the warm-start knapsack loop (removed 2026-12-18): it
+charged **per row**, because it returned on the first row the relaxation would
+not price and on `problem.lp` reached 14 rows of 7033 — an up-front `nnz` charge
+would have billed 500× the work performed (*Item 7: the three re-fits*).
 
 **A charge that fits well can still be the wrong answer.** Pricing
 `PropQueue::clear` per pending occurrence fit both instances at α = 1 and made it

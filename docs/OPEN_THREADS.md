@@ -725,7 +725,9 @@ such failures, and check their proofs.
   (`NOTEBOOK.md`, "The proof emitter without wide integers").
 
 ### Model edits that keep deductions valid
-- **Status:** agreed direction, 2026-11-25; not started.
+- **Status:** agreed direction, 2026-11-25. Since 2026-12-18 the row
+  multipliers survive a decomposition (`NOTEBOOK.md`, "`decompose_slack` keeps
+  the row multipliers"); the rest is not started.
 - **What:** `decompose_slack` turns `Σ a x ≥ b` into `Σ a x − Σ o_k = b`
   with `o_k ≥ 0`: every solution extends, so every deduction stays valid, yet
   it clears the fixing ledger and drops learned rows because they cite the row
@@ -733,6 +735,11 @@ such failures, and check their proofs.
   citations can be rewritten instead. `modify_constraint` can relax a row, so
   the root closure can shrink between solves; restrict it to rows that imply
   the old one, or remove it.
+- **What it costs:** `invalidate_fixing_ledger` also clears the unit rows'
+  multipliers, so the next solve starts below the bound the last one ended
+  at. On OLLLP's MSE22 cdea91fa… three of six decompositions lost 1077, 1976
+  and 2818 of bounds between 17000 and 19000; keeping the unit rows and their
+  multipliers as an experiment, all six lost 0.
 - **Why:** with both, the root closure only grows across solves, and the
   model can be folded in place (one matrix instead of the original and the
   folded copy; see "Memory on very large MaxSAT instances").

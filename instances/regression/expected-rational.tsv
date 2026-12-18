@@ -63,6 +63,10 @@
 # Re-pinned 2026-12-01 for rows unblocked when θ decreases, now propagated
 # over the root closure: problem.lp at `--upper-bound 148000` up by 1.6e-6
 # (ticks +0.09%, cycles unchanged), VeriPB-verified. No other row moved.
+# Re-pinned 2026-12-18 for a warm start that no longer re-prices the rows
+# against the knapsack: the three problem.lp rows with an upper bound moved
+# down, by 7e-6, 4e-6 and 0.005 (ticks -0.7% to -0.9%), VeriPB-verified. No
+# dyadic row moved.
 #
 very-long-running.lp.xz	VAC-consistent	30566	1
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	85203588378850571	9007199254740992
@@ -98,9 +102,9 @@ very-long-running.lp.xz	infeasible	29565	1	--upper-bound 29600
 very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	22452567297390847	2251799813685248	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	30319	72	--upper-bound 426
-problem.lp.xz	VAC-consistent	81317341055259435	549755813888	--upper-bound 148000
-problem.lp.xz	VAC-consistent	263706366514415003	1783192320000	--upper-bound 150000
-problem.lp.xz	VAC-consistent	19013655966652111	128532096000	--upper-bound 200000
+problem.lp.xz	VAC-consistent	10164667631441289	68719476736	--upper-bound 148000
+problem.lp.xz	VAC-consistent	562573581883008781	3804143616000	--upper-bound 150000
+problem.lp.xz	VAC-consistent	399286761559601243	2699174016000	--upper-bound 200000
 #
 # ── Knapsack rows ───────────────────────────────────────────────────────────
 #
