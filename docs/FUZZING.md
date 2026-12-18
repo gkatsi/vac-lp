@@ -532,11 +532,11 @@ VAC state between the incremental and fresh histories. Both executions may be
 valid while reaching different fixpoints.
 
 Some same-history properties remain strong oracles. Repeating `solve` with no
-intervening state change must not decrease the lower bound. Tightening an upper
-bound must not invalidate retained dual feasibility. Decomposing a slack
-variable must preserve the represented mathematical problem; any claim about
-preserving the current dual bound must come from the API contract rather than
-from comparison with a fresh solve.
+intervening state change must not decrease the lower bound. Nor may a solve
+after added rows or columns, a decomposition or a tighter upper bound: these
+keep the dual (`carry_bound` in `execute.rs`, checked since 2026-12-18). The
+exceptions are a modified row, and an upper bound below some column's cost,
+which clamps that cost. A column of negative cost moves the floor by its cost.
 
 ### 5.5 Cross-backend validation
 
@@ -1026,7 +1026,7 @@ Stages 1 to 4 are complete in `tools/api-fuzz`; stage 5 has begun.
   witness, and the per-solve VeriPB check.
 - **Stage 2** — the exact `BigRational` pure-LP dual validator; alternative
   histories (`derive.rs`), each validated independently; the determinism
-  oracle; the repeated-solve bound check; and corpus import, through
+  oracle; the retained-bound check; and corpus import, through
   `--seed-trace` for one trace and `--seed-dir` for a directory of them. A
   client-recorded capture imports like any other trace, observations included:
   `--replay` runs it under every oracle, and seeding mutates it. Rows in such a

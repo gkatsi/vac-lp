@@ -203,6 +203,10 @@ pub mod bridge {
         /// Decompose the slack of inequality `constraint` into a unary
         /// encoding with `n` binary variables. Returns the ID of the
         /// first new order variable. Fails if `n < max_slack`.
+        ///
+        /// Keeps the bound, the duals and the fixings with their unit rows,
+        /// unless the solver holds learned rows: those go, and the fixings
+        /// with them.
         fn decompose_slack(self: &mut Solver, constraint: u32, n: u32) -> Result<u32>;
 
         /// Replace the coefficients/RHS/type of an existing constraint.

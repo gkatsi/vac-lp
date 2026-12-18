@@ -1295,7 +1295,11 @@ impl Solver {
         self.var_degree.push(0);
         self.added_column.push(false);
         self.unit_row_for_var.push([NO_ROW; 2]);
-        self.warm_start_dirty = true;
+        // The column is in no row, so the dual stands as it is. A negative
+        // cost raises the ceiling, though, which can clamp the others less.
+        if obj_coeff < 0 && self.upper_bound.is_some() {
+            self.warm_start_dirty = true;
+        }
         self.csc_dirty = true;
         self.note_model_edit();
         Ok(id)
@@ -2327,8 +2331,13 @@ impl Solver {
                 requested: ub,
             });
         }
+        // The dual prices the clamped objective: it stands as it is unless the
+        // new ceiling clamps some coefficient further.
+        let before = self.effective_objective();
         self.upper_bound = Some(ub);
-        self.warm_start_dirty = true;
+        if self.effective_objective() != before {
+            self.warm_start_dirty = true;
+        }
         self.rc
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         Ok(())
@@ -2495,6 +2504,10 @@ impl Solver {
     /// reused. (Kept, the definition `a·x − t·ℓ ≥ b` of a literal on a dropped
     /// row would still impose `a·x ≥ b`.)
     fn drop_learned_rows(&mut self, edited: ConstraintId) {
+        if !self.learned_entries.iter().any(|entry| entry.live) {
+            self.learned.forget();
+            return;
+        }
         // The internal rows that go, by id: `edited` and every learned row
         // that defines no column, then the definitions over those, to a
         // fixpoint.
@@ -3660,10 +3673,17 @@ impl Solver {
             }
         }
 
-        // Learned rows cite the row as it was, and so may the fixings and the
-        // certificate that rest on them: drop all three, as `modify_constraint`
-        // does.
-        self.invalidate_fixing_ledger();
+        // The fixings stay, with their unit rows, multipliers and
+        // certificates: what follows from the row follows from the new
+        // equality's `≥` half. Propagation on it forces the same literals, and
+        // in a combination that gives it multiplier `y` each order variable
+        // costs `y ≥ 0`, so dropping it loses nothing. Learned rows are the
+        // exception. Their derivations cite the row as it was, so they go,
+        // and with them the fixings that may rest on them, as in
+        // `modify_constraint`.
+        if self.learned_entries.iter().any(|entry| entry.live) {
+            self.invalidate_fixing_ledger();
+        }
         self.drop_learned_rows(internal_c);
 
         // Modify original constraint: becomes equality, order vars replace slack.
@@ -4160,7 +4180,7 @@ mod warm_start_tests {
 
     fn revalidate_warm_start(s: &mut Solver) {
         let effective_obj = s.effective_objective();
-        assert!(s.warm_start_dirty);
+        s.warm_start_dirty = true;
         s.revalidate_warm_start_if_needed(&effective_obj, &mut TickCounter::new(u64::MAX));
     }
 
@@ -4197,6 +4217,93 @@ mod warm_start_tests {
         }
     }
 
+    /// The dual a solve ended with, over the rows and columns it had.
+    #[derive(Debug, PartialEq)]
+    struct Dual {
+        bound: Rational,
+        costs: Vec<ActiveScalar>,
+        rows: Vec<Rational>,
+        units: Vec<Option<(bool, ActiveScalar)>>,
+    }
+
+    impl Dual {
+        fn of(s: &Solver, columns: usize, rows: &[ConstraintId]) -> Self {
+            let columns = (0..columns as u32).map(VarId);
+            Self {
+                bound: s.lower_bound(),
+                costs: columns.clone().map(|j| s.rc.rc_signed(j)).collect(),
+                rows: rows.iter().map(|&c| s.dual_multiplier(c)).collect(),
+                units: columns
+                    .map(|j| s.rc.fixed_value(j).zip(s.rc.unit_multiplier(j)))
+                    .collect(),
+            }
+        }
+    }
+
+    /// `hub` costs 3 and covers five rows, each also covered by its own column
+    /// of cost 1. `2w ≥ 1` forces `w = 1` by rounding and `hub + 2w ≤ 2` then
+    /// `hub = 0`, which the LP does not see. The bound is thus 5, where the LP
+    /// has 3, and unit rows carry the difference.
+    fn solved_hub() -> (Solver, VarId, Vec<ConstraintId>) {
+        let mut s = Solver::new();
+        s.set_collect_certificate(true);
+        let hub = s.add_variable(3).unwrap();
+        let w = s.add_variable(0).unwrap();
+        s.add_constraint(&[(w, 2)], 1, false).unwrap();
+        s.add_constraint(&[(hub, -1), (w, -2)], -2, false).unwrap();
+        let mut rows = Vec::new();
+        for _ in 0..5 {
+            let x = s.add_variable(1).unwrap();
+            rows.push(s.add_constraint(&[(hub, 1), (x, 1)], 1, false).unwrap());
+        }
+        s.set_upper_bound(r(8));
+        s.solve();
+        assert_eq!(s.lower_bound(), r(5));
+        let units = (0..s.num_variables()).filter_map(|j| s.rc.unit_multiplier(VarId(j as u32)));
+        assert!(units.into_iter().any(|u| u > ActiveScalar::from(0)));
+        (s, hub, rows)
+    }
+
+    /// Every edit that leaves the old dual valid keeps all of it: bound,
+    /// reduced costs, row multipliers and unit rows. None needs a rebuild, and
+    /// one finds the same dual.
+    #[test]
+    fn edits_that_only_add_keep_the_dual() {
+        type Edit = fn(&mut Solver, VarId, &[ConstraintId]);
+        let edits: [(&str, Edit); 5] = [
+            ("add_variable", |s, _, _| {
+                s.add_variable(4).unwrap();
+            }),
+            ("add_constraint", |s, hub, _| {
+                let x = s.add_variable(1).unwrap();
+                s.add_constraint(&[(hub, 1), (x, 1)], 1, false).unwrap();
+            }),
+            ("set_upper_bound", |s, _, _| s.set_upper_bound(r(7))),
+            ("decompose_slack", |s, _, rows| {
+                s.decompose_slack(rows[0], 1).unwrap();
+            }),
+            ("decompose_slack of every row", |s, _, rows| {
+                for &c in rows {
+                    s.decompose_slack(c, 2).unwrap();
+                }
+            }),
+        ];
+        for (name, edit) in edits {
+            let (mut s, hub, rows) = solved_hub();
+            let columns = s.num_variables();
+            let before = Dual::of(&s, columns, &rows);
+            let fixed = s.fixed_literals().to_vec();
+            edit(&mut s, hub, &rows);
+            assert_eq!(Dual::of(&s, columns, &rows), before, "{name}, at once");
+            assert!(!s.warm_start_dirty, "{name} needs no rebuild");
+            revalidate_warm_start(&mut s);
+            assert_eq!(Dual::of(&s, columns, &rows), before, "{name}, rebuilt");
+            assert_eq!(s.fixed_literals(), fixed, "{name}");
+            s.solve();
+            assert!(s.lower_bound() >= before.bound, "{name}, solved");
+        }
+    }
+
     /// A multiplier above its row's optimum is still a valid dual, and the
     /// solver's own steps leave such rows: the rebuild must keep it.
     #[test]
@@ -4207,7 +4314,6 @@ mod warm_start_tests {
         let c = s.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
         // 4·1 − (4 − 2) − (4 − 3) = 1, where a multiplier of 2 gives 2.
         s.rc.set_rc_slack(ConstraintId(0), ActiveScalar::from(4));
-        s.warm_start_dirty = true;
         revalidate_warm_start(&mut s);
         assert_eq!(s.dual_multiplier(c), r(4));
         assert_eq!(s.lower_bound(), r(1));

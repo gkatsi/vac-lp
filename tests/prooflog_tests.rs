@@ -1307,6 +1307,52 @@ fn prooflog_logged_incumbent_survives_a_decomposition() {
     }
 }
 
+/// Fixings made before a decomposition keep their certificates, which cite the
+/// row as it was. The proof states the decomposed model and must still verify.
+#[test]
+fn prooflog_fixings_made_before_a_decomposition_verify() {
+    let mut s = Solver::new();
+    s.set_collect_certificate(true);
+    // A triangle of cost 2 per column, bound 3, and a column of cost 4 in one
+    // of its rows: the cutoff rules it out only once the row has a price.
+    let x: Vec<_> = (0..3).map(|_| add_var(&mut s, 2)).collect();
+    let dear = add_var(&mut s, 4);
+    let rows = [
+        s.add_constraint(&[(x[0], 1), (x[1], 1), (dear, 1)], 1, false)
+            .unwrap(),
+        s.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false).unwrap(),
+        s.add_constraint(&[(x[0], 1), (x[2], 1)], 1, false).unwrap(),
+    ];
+    s.set_upper_bound(r(5));
+    s.solve();
+    let bound = s.lower_bound();
+    let fixed = s.fixed_literals().to_vec();
+    let unit_rows = s.fixing_events().len();
+    assert!(!s.certificate_groups().is_empty());
+    assert!(
+        rows.iter()
+            .any(|&c| s.certificate_group_multiplier(0, c) != Some(r(0)))
+    );
+
+    for &row in &rows {
+        s.decompose_slack(row, 2).unwrap();
+        assert_eq!(s.fixed_literals(), fixed, "the fixings stay");
+        s.solve();
+        assert!(s.lower_bound() >= bound);
+        let (opb, pbp, _) = write_proof(&s);
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "veripb must verify:\n{opb}\n{pbp}");
+        }
+    }
+    assert!(unit_rows > 0);
+    assert!(
+        s.fixing_events()
+            .iter()
+            .all(|e| !fixed.contains(&(e.var, e.value))),
+        "a fixing is reported once"
+    );
+}
+
 /// A cutoff supplied on its own retires the solution that justified the last
 /// one: that solution was worth at least as much as the old bound, so it cannot
 /// justify a tighter one.
@@ -1355,26 +1401,18 @@ fn a_rejected_bare_upper_bound_keeps_the_logged_solution() {
 /// (`ConclusionBoundsLBLargerBestSolution`). The strongest truthful claim is
 /// `obj >= ub`, so the conclusion is clamped there.
 ///
-/// Shrunk from a campaign failure (`seed 84`). The cutoff is the cover's own
-/// optimum, so the restricted system `obj <= ub - 1` is contradictory and
-/// delta-zero runs past 4.
+/// The cutoff is the cover's own optimum, so the restricted system
+/// `obj <= ub - 1` is contradictory and delta-zero runs past 4.
 #[test]
 fn a_logged_solution_clamps_the_conclusion_to_its_own_cutoff() {
     let mut s = Solver::new();
-    let x0 = add_var(&mut s, 1);
-    let x1 = add_var(&mut s, 2);
-    let x2 = add_var(&mut s, 1);
-    s.try_set_upper_bound_with_incumbent(r(4), &[x0, x1, x2])
+    let x0 = add_var(&mut s, 4);
+    let x1 = add_var(&mut s, 3);
+    let x2 = add_var(&mut s, 2);
+    s.add_constraint(&[(x0, 4), (x1, 1), (x2, 3)], 4, false)
         .unwrap();
-    s.add_constraint(&[(x2, 4), (x1, 2), (x0, 12)], 18, false)
-        .unwrap();
+    s.try_set_upper_bound_with_incumbent(r(4), &[x0]).unwrap();
     s.set_collect_certificate(true);
-    s.solve();
-    // Two more solves over columns the incumbent never mentioned, which is how
-    // the campaign reached it: each extends the logged solution by a zero.
-    add_var(&mut s, 1);
-    s.solve();
-    add_var(&mut s, 0);
     s.solve();
 
     // The clamp is load-bearing only if the solver really did run past the

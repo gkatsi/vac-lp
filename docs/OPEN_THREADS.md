@@ -725,24 +725,35 @@ such failures, and check their proofs.
   (`NOTEBOOK.md`, "The proof emitter without wide integers").
 
 ### Model edits that keep deductions valid
-- **Status:** agreed direction, 2026-11-25. Since 2026-12-18 the row
-  multipliers survive a decomposition (`NOTEBOOK.md`, "`decompose_slack` keeps
-  the row multipliers"); the rest is not started.
+- **Status:** agreed direction, 2026-11-25. Since 2026-12-18 a decomposition
+  keeps the row multipliers, the fixings, their unit rows and certificates
+  (`NOTEBOOK.md`, "A decomposition keeps the fixings"). Open: learned rows, and
+  `modify_constraint`.
 - **What:** `decompose_slack` turns `Σ a x ≥ b` into `Σ a x − Σ o_k = b`
-  with `o_k ≥ 0`: every solution extends, so every deduction stays valid, yet
-  it clears the fixing ledger and drops learned rows because they cite the row
-  as it was. The old row is the new equality plus the bounds on the `o_k`, so
-  citations can be rewritten instead. `modify_constraint` can relax a row, so
-  the root closure can shrink between solves; restrict it to rows that imply
-  the old one, or remove it.
-- **What it costs:** `invalidate_fixing_ledger` also clears the unit rows'
-  multipliers, so the next solve starts below the bound the last one ended
-  at. On OLLLP's MSE22 cdea91fa… three of six decompositions lost 1077, 1976
-  and 2818 of bounds between 17000 and 19000; keeping the unit rows and their
-  multipliers as an experiment, all six lost 0.
+  with `o_k ≥ 0`. It still drops the learned rows, because their derivations
+  cite the row as it was, and with any live learned row it also drops the
+  fixings, which may rest on them. The old row is the new equality plus the
+  bounds on the `o_k`, so citations can be rewritten instead.
+  `modify_constraint` can relax a row, so the root closure can shrink between
+  solves; restrict it to rows that imply the old one, or remove it.
 - **Why:** with both, the root closure only grows across solves, and the
   model can be folded in place (one matrix instead of the original and the
   folded copy; see "Memory on very large MaxSAT instances").
+
+### A cutoff that clamps the objective can lower the bound
+- **Status:** found 2026-12-18 by the fuzzer's bound check across edits; not
+  started.
+- **What:** `set_upper_bound` clamps every objective coefficient to the cutoff
+  (`effective_objective`). When it clamps one further, the same multipliers
+  can over-price that column, and the excess comes off the bound. Sound, but
+  the next solve can start, and within a budget end, below the last one.
+- **Evidence:** API fuzzer, seeds 127, 914, 1473 and 1772 under 500 ticks per
+  solve: bound 15 to 12, 8/19 to 0, 2 to 1, 4 to 0. `carry_bound` in
+  `tools/api-fuzz` exempts these cutoffs; drop the exemption with the fix.
+- **Next:** a column that costs the cutoff or more is 0 in any better
+  solution. Fix it before the rebuild, with the objective alone as its
+  certificate: the rebuild then moves the excess to its unit row, which
+  costs nothing. A negative cost fixes its column to 1 likewise.
 
 ### Weights of 2^61 and more stall without a word
 - **Status:** diagnosed 2026-12-17, not started. The bound is sound but weak.

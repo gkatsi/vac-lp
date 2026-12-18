@@ -25,8 +25,10 @@ description.
   updates are LP-dual valid; Boolean bound-consistency forcing can additionally
   raise the bound above the LP relaxation optimum by integer reasoning.
 - **Certification**: `--prooflog` writes a VeriPB proof of the reported bound.
-- **Incrementality**: `add_variable`, `add_constraint`, and `decompose_slack` all
-  warm-start from the current dual state; repeated `solve()` calls are idempotent
+- **Incrementality**: `add_variable`, `add_constraint`, `decompose_slack` and a
+  tighter upper bound all keep the dual state, and the next solve continues from
+  it. Two cases can lose bound: a decomposition while learned rows are held, and
+  an upper bound below some column's cost, which clamps that cost. Repeated `solve()` calls are idempotent
   once VAC-consistent.
 - **Determinism**: budgets use abstract ticks rather than wall-clock time, so a
   fixed binary follows the same budgeted trajectory across runs.

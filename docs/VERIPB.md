@@ -276,7 +276,10 @@ collected or a proof tracer is connected; a learned row without one makes
 
 A learned row is removed when a model row is modified or decomposed, since its
 derivation cites the rows as they were. It becomes `0 >= 0` with multiplier 0
-and keeps its id; the proof derives it by `rup >= 0`.
+and keeps its id; the proof derives it by `rup >= 0`. The fixings may rest on
+it and go too. Without learned rows a decomposition keeps them: their
+certificates cite the row, and the `>=` half of the equality it became proves
+the same, each order variable entering with a cost of at least 0.
 
 ### Columns added during a solve
 

@@ -436,6 +436,17 @@ impl ModelState {
     }
 
     /// Whether the exact LP-dual lane can still validate this model.
+    /// Whether the cutoff lies below the cost of some column, which the solver
+    /// then clamps to it (`Solver::effective_objective`).
+    pub fn cutoff_clamps_the_objective(&self) -> bool {
+        let Some(ub) = self.upper_bound else {
+            return false;
+        };
+        let costs = || self.variables.iter().map(|v| i128::from(v.objective));
+        let ceiling = i128::from(ub) - costs().filter(|&c| c < 0).sum::<i128>();
+        costs().any(|c| c.abs() > ceiling.max(0))
+    }
+
     pub fn can_enter_pure_lp(&self) -> bool {
         let excess = self.excess_variables();
         self.upper_bound.is_none()

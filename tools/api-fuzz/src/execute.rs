@@ -10,7 +10,7 @@ use vac_lp::api_trace::{
     IdRef, TraceFixing, TraceFixingEvent, TraceRecord, TraceSetup, TraceSolveResult,
 };
 use vac_lp::model::{ConstraintId, VarId};
-use vac_lp::rational::Rational;
+use vac_lp::rational::{Rational, checked_add_wide};
 #[cfg(feature = "checker")]
 use vac_lp::solver::ProofLogError;
 use vac_lp::solver::{SolveResult, Solver};
@@ -321,12 +321,9 @@ fn run_actions(
     completed.push(program.records()[0].clone());
     let mut checkpoints = Vec::new();
     let mut tolerated = Vec::new();
-    // The bound the previous solve reported, and whether anything at all has
-    // happened since. Two solves with nothing in between see the same model
-    // from the same retained state, so the second cannot report less: the
-    // bound only accumulates. Across an edit no such claim holds.
-    let mut previous_bound: Option<Rational> = None;
-    let mut changed_since_solve = false;
+    // What the next solve must at least report: the bound of the last one,
+    // carried over the actions since that keep the dual (see [`carry_bound`]).
+    let mut retained_bound: Option<Rational> = None;
     // What this run saw at the solve just executed, kept so a recorded
     // observation can be checked against it. Any other action retires it: an
     // observation describes the solve immediately before it, not the last one.
@@ -437,14 +434,14 @@ fn run_actions(
                 result,
             ) {
                 Ok(mut checkpoint) => {
-                    if let Some(previous) = previous_bound.filter(|_| !changed_since_solve)
+                    if let Some(previous) = retained_bound
                         && checkpoint.lower_bound < previous
                     {
                         let failure = ExecutionFailure::new(
                             action_index,
                             "BoundDecreased",
                             format!(
-                                "a repeated solve reported {} after {}",
+                                "the solve reported {}, where the dual kept since the last one has {}",
                                 checkpoint.lower_bound, previous
                             ),
                         );
@@ -454,7 +451,7 @@ fn run_actions(
                             return Err(failure);
                         }
                     }
-                    previous_bound = Some(checkpoint.lower_bound);
+                    retained_bound = Some(checkpoint.lower_bound);
                     // Certify this solve's bound now, while the solver still
                     // describes the state that produced it: a later edit would
                     // make the proof unemittable, and a later solve would
@@ -478,11 +475,10 @@ fn run_actions(
                 Err(failure) if config.tolerates(failure.kind) => tolerated.push(failure),
                 Err(failure) => return Err(failure),
             }
-            changed_since_solve = false;
             observed = Some(observation.clone());
             completed.push(observation);
         } else {
-            changed_since_solve = true;
+            retained_bound = retained_bound.and_then(|bound| carry_bound(bound, action, &model));
             observed = None;
         }
     }
@@ -501,6 +497,27 @@ fn run_actions(
         tolerated,
         streamed_solves,
     })
+}
+
+/// The bound the solver's dual still has after `action`, given the one it had
+/// before. A solve starts from the dual the last one ended with and its bound
+/// only accumulates, so this is a floor for what the next solve reports.
+///
+/// Two actions may lose some of it. A modified row can be weaker than it was,
+/// and a cutoff below a column's cost clamps that cost, so the same dual
+/// prices a smaller objective (`docs/OPEN_THREADS.md`, "A cutoff that clamps
+/// the objective can lower the bound"). A decomposition keeps the dual only
+/// while no row is learned, which no program asks for. A column of negative
+/// cost moves the bound by that cost. `model` is the one after `action`.
+fn carry_bound(bound: Rational, action: &TraceRecord, model: &ModelState) -> Option<Rational> {
+    match action {
+        TraceRecord::ModifyConstraint { .. } => None,
+        TraceRecord::SetUpperBound { .. } if model.cutoff_clamps_the_objective() => None,
+        TraceRecord::AddVariable { objective, .. } if *objective < 0 => {
+            checked_add_wide(bound, Rational::from(*objective))
+        }
+        _ => Some(bound),
+    }
 }
 
 /// A shared buffer the solver writes the streamed proof into, read back after
