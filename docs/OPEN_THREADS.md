@@ -744,6 +744,20 @@ such failures, and check their proofs.
   model can be folded in place (one matrix instead of the original and the
   folded copy; see "Memory on very large MaxSAT instances").
 
+### Weights of 2^61 and more stall without a word
+- **Status:** diagnosed 2026-12-17, not started. The bound is sound but weak.
+- **What:** a step that would push a reduced cost past
+  `RC_SAFE_MAX = i64::MAX / 4` (`vac/foic.rs`; the same limit in `ept.rs`) is
+  refused like an overflow. An objective coefficient of about 2^61 is past it
+  from the start, so the bound stays 0, and nothing tells the caller:
+  `bound_is_exact()` is true, since nothing was rounded.
+- **Evidence:** a triangle `x + y ≥ 1` of equal weights of about 2^61 gives 0;
+  three disjoint triangles of weight 2^60 + 1 stop at 2^61 − 1.
+- **Next:** tell the caller, by a `MisuseError` for a coefficient the solver
+  cannot move or by a flag beside `bound_is_exact`. Scaling the objective down
+  by a power of two is the caller's choice; OLLLP plans it in its adapter (its
+  `docs/OPEN_THREADS.md`).
+
 ### Pure-LP mode does not terminate on an infeasible LP
 - **Status:** known, unfixed.
 - **Evidence:** `NOTEBOOK.md`, section of the same name.
